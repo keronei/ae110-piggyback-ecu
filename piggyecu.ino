@@ -11,6 +11,16 @@
 // samples and does not touch the firing/sync logic.
 #define CFG_RAW_IGT_LOG 1
 
+// Set to 1 to actually apply the dwell-recovery delay (Timer4-scheduled
+// coil-off aligned to the predicted real stock fall). Set to 0 for a plain
+// data-collection build: fires immediately on the rising edge (same as
+// before the delay scheme existed) while RawDwell/CalcDwell/SparkDeltaUs
+// logging keeps working normally - lets you rev/drive without the delay
+// in the loop while still gathering calibration data. All the Timer4/delay
+// code stays in place either way; this just short-circuits it to delay=0.
+// CURRENTLY 1 - delay enabled, per the drive log this table was built from.
+#define ENABLE_DWELL_DELAY 1
+
 volatile unsigned long timer2_overflow_count;
 
 volatile float vbatt_filtered = 12.0;  // initial guess (safe)
@@ -92,7 +102,7 @@ unsigned long edgeInterval = 0;
 byte validEdgeCount = 0;
 
 const unsigned long DWELL_MIN_US = 1000UL;
-const unsigned long DWELL_MAX_US = 4000UL;
+const unsigned long DWELL_MAX_US = 7000UL;  // raised for 2ZR-FE coils - see dwell_v/dwell_us below
 
 // --- Volatile state for ISR-friendly operation ---
 volatile unsigned long lastDwellRequestMicros = 0;
@@ -101,12 +111,54 @@ volatile unsigned long currentDwellUs = 2000;  // default in case
 // IIR smoothing
 const float VBATT_ALPHA = 0.08;  // smoothing factor (0..1). larger = faster response
 
-// Dwell table (voltage ascending)
-const uint8_t TABLE_LEN = 13;
-const float dwell_v[TABLE_LEN] = { 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 12.5, 13.0, 13.5, 14.0, 14.5, 15.0, 16.0 };
+// Dwell table (voltage ascending). Sourced from a 2ZR-FE/2ZR-FAE-specific
+// coil dwell spec (aftermarket performance coil listing for this engine
+// application - not a datasheet for this exact coil part number, but a
+// strong application-matched reference). Previous table (~1300-1400us at
+// 14V) was roughly half of what these coils actually need and was very
+// likely undercharging them.
+const uint8_t TABLE_LEN = 8;
+const float dwell_v[TABLE_LEN] = { 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0 };
 const unsigned long dwell_us[TABLE_LEN] = {
-  4000UL, 3600UL, 3200UL, 2800UL, 2400UL, 2000UL, 1850UL, 1700UL, 1550UL, 1400UL, 1300UL, 1200UL, 1000UL
+  6400UL, 5300UL, 4500UL, 3700UL, 3000UL, 2600UL, 2300UL, 2100UL
 };
+
+// --- Dwell recovery: delay-then-dwell scheduling ---
+// Goal: coil-OFF (spark) should land at the same point the stock ECU's real
+// IGT pulse would have ended, WITHOUT holding the coil energized for the
+// stock system's full (much longer) pulse width. We delay the dwell START
+// by (predicted real pulse width - our actual required dwell), then dwell
+// for just currentDwellUs as before.
+//
+// predict_rpm[]/predict_dwell_us[] below is the calibration table (RPM
+// ascending), same structure as dwell_v[]/dwell_us[]. Sources:
+//   766-4482 RPM - 200-RPM-bucket averages from a real drive log with the
+//                  delay enabled (100+ samples in some buckets) - replaces
+//                  an earlier, much sparser table over this same range and
+//                  finally gives real coverage of 3700-4482 RPM instead of
+//                  a straight line bridging two distant points.
+//   5400 RPM     - single sparse sample from an earlier test; PLACEHOLDER,
+//                  the 4482-5400 gap is still unmeasured and linearly
+//                  bridged - narrower than before, but not yet real data.
+#define PREDICT_TABLE_LEN 21
+const unsigned long predict_rpm[PREDICT_TABLE_LEN] = {
+  766, 888, 1051, 1296, 1496, 1702, 1899, 2090, 2298, 2502, 2687,
+  2896, 3103, 3271, 3497, 3696, 3901, 4124, 4355, 4482, 5400
+};
+const unsigned long predict_dwell_us[PREDICT_TABLE_LEN] = {
+  7649, 7418, 6718, 5971, 5687, 5355, 5148, 4937, 4709, 4563, 4399,
+  4293, 4295, 4259, 4262, 4263, 4218, 4195, 4085, 4136, 3688
+};
+
+volatile unsigned long ctrlLastRiseTime = 0;  // control-path RPM tracking - separate from raw-log vars
+volatile unsigned long currentRpm = 0;
+
+volatile int pendingCoilPin = 0;       // coil queued to start dwell when Timer4's delay elapses
+volatile bool dwellStartPending = false;
+
+volatile unsigned long dwellCycleStartTime = 0;  // set at rising edge; used by the loop() safety backstop
+volatile unsigned int backstopMissCount = 0;     // counts times the backstop had to force a coil off
+#define SAFETY_MAX_CYCLE_US 18000UL  // rising-edge -> forced coil-off ceiling (delay + dwell), above worst-case idle numbers seen so far
 
 void validateSync() {
 
@@ -158,6 +210,13 @@ volatile unsigned long ignore_igt_until = 0;
 volatile unsigned long rawRiseTime = 0;      // time of most recent rising edge
 volatile unsigned long rawPrevRiseTime = 0;  // time of the rising edge before that (for RPM)
 volatile unsigned long rawDwellUs = 0;       // most recent real fall - rise (stock dwell)
+volatile unsigned long rawRpmForDwell = 0;   // RPM computed from the SAME two edges that bound rawDwellUs - trustworthy pairing, unlike a print-time snapshot
+volatile unsigned long rawFallTime = 0;      // absolute time of the most recent real IGT falling edge
+
+// How far our derived spark (coil-off) lands from the real stock IGT fall
+// - i.e. how close the dwell-recovery scheme is actually landing spark to
+// where the stock ECU intended it. Written from ISR(TIMER1_COMPA_vect).
+volatile unsigned long ourSparkTime = 0;  // absolute time our dwell ended (coil off / spark)
 
 // --- TEMPORARY: pin down the CalcDwell=4000 anomaly ---
 // Captures the exact raw ADC count and vbat value at the moment they're
@@ -166,6 +225,62 @@ volatile unsigned long rawDwellUs = 0;       // most recent real fall - rise (st
 volatile int dbgRawADC = 0;
 volatile float dbgVbatArg = 0;
 
+
+// Turns the given coil on and starts Timer1 for the actual charge duration.
+// Called either immediately from onIGTRising() (delay == 0) or from
+// ISR(TIMER4_COMPA_vect) once the scheduled delay has elapsed.
+void beginDwell(int coilPin) {
+  if (coilPin == COIL_1_PIN) {
+    PORTC |= (1 << PC7);  // Pin 30 HIGH
+  } else if (coilPin == COIL_3_PIN) {
+    PORTC |= (1 << PC5);  // Pin 32 HIGH
+  } else if (coilPin == COIL_4_PIN) {
+    PORTC |= (1 << PC3);  // Pin 34 HIGH
+  } else if (coilPin == COIL_2_PIN) {
+    PORTD |= (1 << PD7);  // Pin 38 HIGH
+  }
+
+  if(currentDwellUs > 4000){
+    currentDwellUs = 4000;
+  }
+
+  uint16_t ocr = (currentDwellUs * 2) - 1;
+
+  TCCR1B = 0;
+  TCNT1 = 0;  // Reset Timer1 count
+  TIFR1 = (1 << OCF1A);
+  OCR1A = ocr;
+
+  TIMSK1 |= (1 << OCIE1A);
+  TCCR1B = (1 << WGM12) | (1 << CS11);  // Start Timer1 with prescaler 8
+}
+
+// Predicts the stock ECU's real IGT pulse width (RawDwell) at a given RPM,
+// via the same clamp-then-interpolate structure as lookupDwellUs(), using
+// predict_rpm[]/predict_dwell_us[] above. Below the lowest calibrated RPM,
+// returns the lowest table entry (matches "fixed idle delay" behaviour);
+// above the highest, returns the highest entry.
+unsigned long predictedRawDwellUs(unsigned long rpm) {
+  if (rpm <= predict_rpm[0]) return predict_dwell_us[0];
+  if (rpm >= predict_rpm[PREDICT_TABLE_LEN - 1]) return predict_dwell_us[PREDICT_TABLE_LEN - 1];
+
+  uint8_t i = 0;
+  while (i < PREDICT_TABLE_LEN - 1 && rpm > predict_rpm[i + 1]) i++;
+
+  unsigned long r0 = predict_rpm[i];
+  unsigned long r1 = predict_rpm[i + 1];
+  unsigned long d0 = predict_dwell_us[i];
+  unsigned long d1 = predict_dwell_us[i + 1];
+
+  float t = (float)(rpm - r0) / (float)(r1 - r0);
+  // Cast to float before subtracting - d1 is usually smaller than d0, and
+  // (d1 - d0) as unsigned long silently underflows/wraps instead of going
+  // negative. Same trap lookupDwellUs() had; fixed here from the start.
+  float dwe = (float)d0 + t * ((float)d1 - (float)d0);
+  unsigned long d = (unsigned long)(dwe + 0.5f);
+
+  return d;
+}
 
 void onIGTRising(void) {
   allgtcount++;
@@ -192,35 +307,37 @@ void onIGTRising(void) {
 
   lastEdgeMicros = t;
 
+  // Control-path RPM (separate from the raw-log RPM calc). 0 on the very
+  // first accepted edge - predictedRawDwellUs(0) treats that like <=1000 RPM.
+  unsigned long interval = (ctrlLastRiseTime != 0) ? (t - ctrlLastRiseTime) : 0;
+  ctrlLastRiseTime = t;
+  if (interval > 0) currentRpm = 30000000UL / interval;
+
   if (!g_coil_trigger_active) {
     gtcount++;
 
-    //Direct port manipulation for speed
-    if (nextCoilToFire == COIL_1_PIN) {
-      PORTC |= (1 << PC7);  // Pin 30 HIGH
-    } else if (nextCoilToFire == COIL_3_PIN) {
-      PORTC |= (1 << PC5);  // Pin 32 HIGH
-    } else if (nextCoilToFire == COIL_4_PIN) {
-      PORTC |= (1 << PC3);  // Pin 34 HIGH
-    } else if (nextCoilToFire == COIL_2_PIN) {
-      PORTD |= (1 << PD7);  // Pin 38 HIGH
-    }
-
     last_igt_time = t;
+    dwellCycleStartTime = t;
 
-    uint16_t ocr = (currentDwellUs * 2) - 1;
+    unsigned long predicted = predictedRawDwellUs(currentRpm);
+    unsigned long delay = (predicted > currentDwellUs) ? (predicted - currentDwellUs) : 0;
 
-    TCCR1B = 0;
-    TCNT1 = 0;  // Reset Timer1 count
-    TIFR1 = (1 << OCF1A);
-    OCR1A = ocr;
+#if !ENABLE_DWELL_DELAY
+    delay = 0;  // data-collection build: always fire immediately
+#endif
 
     g_coil_trigger_active = true;
 
-    TIMSK1 |= (1 << OCIE1A);
-    TCCR1B = (1 << WGM12) | (1 << CS11);  // Start Timer1 with prescaler 8
+    if (delay == 0) {
+      beginDwell(nextCoilToFire);
+    } else {
+      pendingCoilPin = nextCoilToFire;
+      dwellStartPending = true;
+      startTimer4_us((uint16_t)delay);
+    }
 
-    ignore_igt_until = lastDwellRequestMicros + currentDwellUs + 300;
+    // Covers the full delay + dwell window, not just the dwell itself.
+    ignore_igt_until = lastDwellRequestMicros + delay + currentDwellUs + 300;
 
   } else {
     // Find a way to compensate for the miss here - spoils the whole flow if one is missed.
@@ -232,6 +349,9 @@ void onIGTRising(void) {
 
     TCCR1B = 0;
     TCNT1 = 0;
+    TCCR4B = (1 << WGM42);
+    TIMSK4 &= ~(1 << OCIE4A);
+    dwellStartPending = false;
     g_coil_trigger_active = false;
   }
 }
@@ -258,8 +378,21 @@ ISR(PCINT2_vect) {
     } else {
       // A10 is now LOW (falling edge)
 #if CFG_RAW_IGT_LOG
+      unsigned long fallNow = microSeconds();
+      rawFallTime = fallNow;
       if (rawRiseTime != 0) {
-        rawDwellUs = elapsedMicroseconds(rawRiseTime);//microSeconds() - rawRiseTime;
+        rawDwellUs = fallNow - rawRiseTime;
+        // Paired same-cycle RPM: rawRiseTime/rawPrevRiseTime are exactly
+        // the two rising edges bounding THIS dwell (this cycle's rise and
+        // the one before it), captured here rather than left for the print
+        // block to snapshot independently 500ms later - that gap is enough
+        // for several pulses to pass at idle, so the print could otherwise
+        // pair this RawDwell with a stale/mismatched RPM from a different
+        // cycle. rawRpmForDwell is the trustworthy, correctly-paired value.
+        if (rawPrevRiseTime != 0) {
+          unsigned long pairedInterval = rawRiseTime - rawPrevRiseTime;
+          if (pairedInterval > 0) rawRpmForDwell = 30000000UL / pairedInterval;
+        }
       }
 #endif
       if (syncState != SYNCED) {
@@ -358,6 +491,33 @@ ISR(TIMER3_COMPA_vect) {
   PORTG &= ~(1 << PG5);  // Pin 4 LOW
 }
 
+// Schedules the dwell-recovery delay: dedicated to Timer4 (separate from
+// Timer1's dwell duration and Timer3's IGF pulse) so this scheduling can't
+// be entangled with either of those. Same 0.5us/tick pattern as Timer3.
+void startTimer4_us(uint16_t duration_us) {
+  TCCR4B = (1 << WGM42);  // CTC, no clock source yet
+  TIMSK4 &= ~(1 << OCIE4A);
+  TIFR4 |= (1 << OCF4A);  // clear stale flag
+
+  uint16_t ocr = (duration_us * 2) - 1;  // prescaler 8 -> 0.5us/tick
+  TCNT4 = 0;
+  OCR4A = ocr;
+
+  TIMSK4 |= (1 << OCIE4A);
+  TCCR4B |= (1 << CS41);  // prescaler 8, start
+}
+
+ISR(TIMER4_COMPA_vect) {
+  TCCR4B = (1 << WGM42);  // stop the clock, keep CTC mode
+  TIMSK4 &= ~(1 << OCIE4A);
+  TIFR4 |= (1 << OCF4A);
+
+  if (!dwellStartPending) return;
+  dwellStartPending = false;
+
+  beginDwell(pendingCoilPin);
+}
+
 ISR(TIMER2_OVF_vect) {
   timer2_overflow_count++;
 }
@@ -375,6 +535,10 @@ ISR(TIMER1_COMPA_vect) {
   if (!g_coil_trigger_active) {
     return;
   }
+
+#if CFG_RAW_IGT_LOG
+  ourSparkTime = microSeconds();
+#endif
 
   if (nextCoilToFire == COIL_4_PIN) {
     PORTC &= ~(1 << PC3);         // Pin 34 LOW
@@ -428,6 +592,22 @@ void setupTimer3() {
 
   // Clear stale flag
   TIFR3 |= (1 << OCF3A);
+}
+
+void setupTimer4() {
+
+  TCCR4A = 0;
+  TCCR4B = 0;
+  TCNT4 = 0;
+
+  // CTC mode
+  TCCR4B |= (1 << WGM42);
+
+  // DO NOT enable interrupt here - startTimer4_us() does that per-use
+  TIMSK4 &= ~(1 << OCIE4A);
+
+  // Clear stale flag
+  TIFR4 |= (1 << OCF4A);
 }
 
 int startup = 0;
@@ -491,6 +671,7 @@ void setup(void) {
   TIMSK1 |= (1 << OCIE1A);  // Enable interrupt for Timer1 Compare Match A
 
   setupTimer3();
+  setupTimer4();
 
   while(startup < 15){
       digitalWrite(7, HIGH);
@@ -534,15 +715,19 @@ void loop(void) {
 
 #if CFG_RAW_IGT_LOG
     // Snapshot ISR-written values atomically (they're touched from
-    // ISR(PCINT2_vect), so a plain read here could tear).
+    // ISR(PCINT2_vect) / ISR(TIMER1_COMPA_vect), so a plain read here could tear).
     cli();
-    unsigned long riseSample = rawRiseTime;
-    unsigned long prevRiseSample = rawPrevRiseTime;
     unsigned long dwellSample = rawDwellUs;
+    unsigned long rpm = rawRpmForDwell;  // paired to dwellSample - see ISR comment
+    unsigned long fallSample = rawFallTime;
+    unsigned long sparkSample = ourSparkTime;
     sei();
 
-    unsigned long intervalUs = elapsedMicroseconds(prevRiseSample, riseSample);
-    unsigned long rpm = (intervalUs > 0) ? (30000000UL / intervalUs) : 0;
+    // How far our derived spark lands from the real stock IGT fall.
+    // Positive = we fire BEFORE the stock fall (early); negative = we fire
+    // AFTER it (late). Wraparound-safe: unsigned subtraction reinterpreted
+    // as signed correctly recovers the true (small) difference either way.
+    long sparkDeltaUs = (long)(fallSample - sparkSample);
 
     simpletx("RPM: ");
     simpletx(inttochar(rpm, myBuffer, sizeof(myBuffer)));
@@ -556,6 +741,9 @@ void loop(void) {
     simpletx(inttochar(dbgRawADC, myBuffer, sizeof(myBuffer)));
     simpletx(", VBatArg: ");
     simpletx(format(dbgVbatArg * 1000.0f));
+    simpletx(", SparkDeltaUs: ");
+    simpletx(inttochar((int)sparkDeltaUs, myBuffer, sizeof(myBuffer)));
+    simpletx(" (+early/-late)");
     simpletx("\n");
 
 #else
@@ -586,6 +774,9 @@ void loop(void) {
     simpletx("  ");
     simpletx("StillF: ");
     simpletx(inttochar(igtcountmiss, myBuffer, sizeof(myBuffer)));
+    simpletx("  ");
+    simpletx("Backstop: ");
+    simpletx(inttochar(backstopMissCount, myBuffer, sizeof(myBuffer)));
     simpletx("\n");
 
 #endif
@@ -599,6 +790,27 @@ void loop(void) {
     if (elapsedMicroseconds(lastIGF) > 20000) {  // >2ms HIGH
       PORTG &= ~(1 << PG5);                      // force low
       stopTimer3();
+    }
+  }
+
+  // Safety backstop: catches a coil left on too long, whether because the
+  // scheduled delay (Timer4) or the dwell timeout (Timer1) never fired.
+  // Should essentially never trigger in normal operation - if it does,
+  // that's the signal something upstream (a missed edge, a stuck timer)
+  // needs attention, not just a routine miss.
+  if (g_coil_trigger_active) {
+    if (elapsedMicroseconds(dwellCycleStartTime) > SAFETY_MAX_CYCLE_US) {
+      cli();
+      PORTC &= ~((1 << PC7) | (1 << PC5) | (1 << PC3));
+      PORTD &= ~(1 << PD7);
+      TCCR1B = 0;
+      TCNT1 = 0;
+      TCCR4B = (1 << WGM42);
+      TIMSK4 &= ~(1 << OCIE4A);
+      dwellStartPending = false;
+      g_coil_trigger_active = false;
+      backstopMissCount++;
+      sei();
     }
   }
 
@@ -631,6 +843,9 @@ void loop(void) {
       g_coil_trigger_active = false;
       TCCR1B = 0;
       TCNT1 = 0;
+      TCCR4B = (1 << WGM42);
+      TIMSK4 &= ~(1 << OCIE4A);
+      dwellStartPending = false;
       PORTC &= ~((1 << PC7) | (1 << PC5) | (1 << PC3));
       PORTD &= ~(1 << PD7);
       sei();

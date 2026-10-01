@@ -102,7 +102,7 @@ unsigned long edgeInterval = 0;
 byte validEdgeCount = 0;
 
 const unsigned long DWELL_MIN_US = 1000UL;
-const unsigned long DWELL_MAX_US = 7000UL;  // raised for 2ZR-FE coils - see dwell_v/dwell_us below
+const unsigned long DWELL_MAX_US = 4000UL;  // known-safe ceiling per request - was 7000, capped back down
 
 // --- Volatile state for ISR-friendly operation ---
 volatile unsigned long lastDwellRequestMicros = 0;
@@ -111,16 +111,15 @@ volatile unsigned long currentDwellUs = 2000;  // default in case
 // IIR smoothing
 const float VBATT_ALPHA = 0.08;  // smoothing factor (0..1). larger = faster response
 
-// Dwell table (voltage ascending). Sourced from a 2ZR-FE/2ZR-FAE-specific
-// coil dwell spec (aftermarket performance coil listing for this engine
-// application - not a datasheet for this exact coil part number, but a
-// strong application-matched reference). Previous table (~1300-1400us at
-// 14V) was roughly half of what these coils actually need and was very
-// likely undercharging them.
+// Dwell table (voltage ascending). Base curve sourced from a 2ZR-FE/2ZR-FAE
+// coil dwell spec (see DWELL_MAX_US note above), then capped at a known-safe
+// 4000us ceiling - the 9-11V entries would otherwise call for 4500-6400us,
+// clipped flat to 4000 instead. 12V and up were already under 4000 and are
+// unchanged from the sourced curve.
 const uint8_t TABLE_LEN = 8;
 const float dwell_v[TABLE_LEN] = { 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0 };
 const unsigned long dwell_us[TABLE_LEN] = {
-  6400UL, 5300UL, 4500UL, 3700UL, 3000UL, 2600UL, 2300UL, 2100UL
+  4000UL, 4000UL, 4000UL, 3700UL, 3000UL, 2600UL, 2300UL, 2100UL
 };
 
 // --- Dwell recovery: delay-then-dwell scheduling ---
@@ -132,26 +131,32 @@ const unsigned long dwell_us[TABLE_LEN] = {
 //
 // predict_rpm[]/predict_dwell_us[] below is the calibration table (RPM
 // ascending), same structure as dwell_v[]/dwell_us[]. Sources:
-//   766-4482 RPM - 200-RPM-bucket averages from a real drive log with the
-//                  delay enabled (100+ samples in some buckets) - replaces
-//                  an earlier, much sparser table over this same range and
-//                  finally gives real coverage of 3700-4482 RPM instead of
-//                  a straight line bridging two distant points.
-//   5400 RPM     - single sparse sample from an earlier test; PLACEHOLDER,
-//                  the 4482-5400 gap is still unmeasured and linearly
-//                  bridged - narrower than before, but not yet real data.
-#define PREDICT_TABLE_LEN 21
+//   553-648 RPM   - very-low idle, 200-RPM-bucket averages with 282 and 346
+//                   samples respectively - real coverage of the current
+//                   ~500 RPM idle, previously just flat-clamped from 766.
+//   766-4482 RPM  - 200-RPM-bucket averages from an earlier drive log.
+//   5129-5942 RPM - real coverage from two drive logs reaching up to 5942
+//                   RPM, replacing the old single sparse 5400 sample and
+//                   the long unmeasured/linearly-bridged gap above 4482.
+//                   The 5506-5942 tail comes from few samples (1-3 each)
+//                   and shows a slight uptick rather than continued
+//                   decline - left as measured rather than smoothed, but
+//                   worth re-verifying with more high-RPM samples later.
+#define PREDICT_TABLE_LEN 27
 const unsigned long predict_rpm[PREDICT_TABLE_LEN] = {
-  766, 888, 1051, 1296, 1496, 1702, 1899, 2090, 2298, 2502, 2687,
-  2896, 3103, 3271, 3497, 3696, 3901, 4124, 4355, 4482, 5400
+  553, 648, 766, 888, 1051, 1296, 1496, 1702, 1899, 2090, 2298, 2502, 2687,
+  2896, 3103, 3271, 3497, 3696, 3901, 4124, 4355, 4482, 5129, 5357, 5506, 5730, 5942
 };
 const unsigned long predict_dwell_us[PREDICT_TABLE_LEN] = {
-  7649, 7418, 6718, 5971, 5687, 5355, 5148, 4937, 4709, 4563, 4399,
-  4293, 4295, 4259, 4262, 4263, 4218, 4195, 4085, 4136, 3688
+  8536, 8033, 7649, 7418, 6718, 5971, 5687, 5355, 5148, 4937, 4709, 4563, 4399,
+  4293, 4295, 4259, 4262, 4263, 4218, 4195, 4085, 4136, 3760, 3680, 3564, 3583, 3628
 };
 
 volatile unsigned long ctrlLastRiseTime = 0;  // control-path RPM tracking - separate from raw-log vars
 volatile unsigned long currentRpm = 0;
+volatile unsigned long prevRpm = 0;        // currentRpm from one cycle earlier, for lag compensation
+volatile bool rpmHistoryValid = false;     // true once we have two real intervals to compare
+#define RPM_LAG_COMPENSATION_DIVISOR 2     // project half the last cycle's RPM delta forward; tune later with real acceleration data
 
 volatile int pendingCoilPin = 0;       // coil queued to start dwell when Timer4's delay elapses
 volatile bool dwellStartPending = false;
@@ -240,10 +245,6 @@ void beginDwell(int coilPin) {
     PORTD |= (1 << PD7);  // Pin 38 HIGH
   }
 
-  if(currentDwellUs > 4000){
-    currentDwellUs = 4000;
-  }
-
   uint16_t ocr = (currentDwellUs * 2) - 1;
 
   TCCR1B = 0;
@@ -260,6 +261,24 @@ void beginDwell(int coilPin) {
 // predict_rpm[]/predict_dwell_us[] above. Below the lowest calibrated RPM,
 // returns the lowest table entry (matches "fixed idle delay" behaviour);
 // above the highest, returns the highest entry.
+// currentRpm is computed from the interval between the two most recent
+// rising edges, so by construction it reflects the PREVIOUS cycle's speed,
+// not the current one - harmless at steady RPM, but during a fast
+// acceleration pull it systematically under-reads true current RPM, which
+// (since real dwell decreases with RPM) makes predictedRawDwellUs() predict
+// more delay than it should, pushing spark later right when it shouldn't.
+// Projects forward using a fraction (RPM_LAG_COMPENSATION_DIVISOR) of the
+// most recent cycle-to-cycle delta, rather than the full delta, to avoid
+// amplifying ordinary idle RPM hunting into extra jitter. Returns
+// currentRpm unchanged until a second real interval is available.
+unsigned long projectedRpm(unsigned long curRpm, unsigned long prvRpm, bool historyValid) {
+  if (!historyValid) return curRpm;
+
+  long delta = (long)curRpm - (long)prvRpm;
+  long projected = (long)curRpm + delta / RPM_LAG_COMPENSATION_DIVISOR;
+  return (projected > 0) ? (unsigned long)projected : 0;
+}
+
 unsigned long predictedRawDwellUs(unsigned long rpm) {
   if (rpm <= predict_rpm[0]) return predict_dwell_us[0];
   if (rpm >= predict_rpm[PREDICT_TABLE_LEN - 1]) return predict_dwell_us[PREDICT_TABLE_LEN - 1];
@@ -303,7 +322,7 @@ void onIGTRising(void) {
     return;
   }
 
-  lastDwellRequestMicros = microSeconds();
+  lastDwellRequestMicros = t;  // reuse t - nothing time-sensitive happened since it was taken
 
   lastEdgeMicros = t;
 
@@ -311,7 +330,13 @@ void onIGTRising(void) {
   // first accepted edge - predictedRawDwellUs(0) treats that like <=1000 RPM.
   unsigned long interval = (ctrlLastRiseTime != 0) ? (t - ctrlLastRiseTime) : 0;
   ctrlLastRiseTime = t;
-  if (interval > 0) currentRpm = 30000000UL / interval;
+  if (interval > 0) {
+    if (currentRpm != 0) {
+      prevRpm = currentRpm;
+      rpmHistoryValid = true;
+    }
+    currentRpm = 30000000UL / interval;
+  }
 
   if (!g_coil_trigger_active) {
     gtcount++;
@@ -319,7 +344,7 @@ void onIGTRising(void) {
     last_igt_time = t;
     dwellCycleStartTime = t;
 
-    unsigned long predicted = predictedRawDwellUs(currentRpm);
+    unsigned long predicted = predictedRawDwellUs(projectedRpm(currentRpm, prevRpm, rpmHistoryValid));
     unsigned long delay = (predicted > currentDwellUs) ? (predicted - currentDwellUs) : 0;
 
 #if !ENABLE_DWELL_DELAY

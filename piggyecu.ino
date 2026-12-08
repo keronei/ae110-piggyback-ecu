@@ -1,10 +1,17 @@
 #include <avr/pgmspace.h>
 #include <EEPROM.h>
-//#include <avr/wdt.h>
+#include <avr/wdt.h>
 
 #include <avr/sleep.h>
 
-#define myubbr (16000000 / 16 / 9600 - 1)
+// Serial speed. 38400 gives UBRR=25 = 38462 baud (0.16% error, clean). A raw-log
+// line (~141 chars) takes ~37 ms on the wire. The logger/serial monitor must be
+// set to 38400 to match (it was 9600 before this change).
+#define SERIAL_BAUD 38400UL
+#define myubbr (16000000UL / 16 / SERIAL_BAUD - 1)
+
+// How often a log line is printed, independent of the LED heartbeat (500 ms per toggle).
+#define LOG_INTERVAL_US 500000UL
 
 // Set to 1 to run the raw IGT dwell-logging test (see loop()).
 // This swaps the normal heartbeat debug line for RPM/VB/RawDwell/CalcDwell
@@ -51,10 +58,12 @@ unsigned long microSeconds(void) {
 
 
 unsigned long elapsedMicroseconds(unsigned long startMicroSeconds, unsigned long currentMicroseconds) {
-  if (currentMicroseconds >= startMicroSeconds) {
-    return currentMicroseconds - startMicroSeconds;
-  }
-  return 0xFFFFFFFF - (startMicroSeconds - currentMicroseconds);
+  unsigned long d = currentMicroseconds - startMicroSeconds;  // correct across the 32-bit wrap
+  // If "start" is slightly AHEAD of "current" (an ISR stamped it a moment after
+  // the clock was read, or it was stamped against the pre-init2() clock), d
+  // comes out ~4.29e9 and every timeout test fires. Treat a skew under 1 s as 0.
+  if (d > 0xFFFFFFFFUL - 1000000UL) return 0;
+  return d;
 }
 
 unsigned long elapsedMicroseconds(unsigned long startMicroSeconds) {
@@ -65,6 +74,9 @@ char intBuffer[12];
 
 int gtcount = 0;
 int allgtcount = 0;
+volatile unsigned long lastBatCheck = 0;
+
+volatile unsigned long lastLogTime = 0;
 
 volatile bool g_coil_trigger_active = false;
 
@@ -116,10 +128,12 @@ const float VBATT_ALPHA = 0.08;  // smoothing factor (0..1). larger = faster res
 // 4000us ceiling - the 9-11V entries would otherwise call for 4500-6400us,
 // clipped flat to 4000 instead. 12V and up were already under 4000 and are
 // unchanged from the sourced curve.
+// 2026-10-24: floored at 3000us (13V = 3300) - the sourced 2.6ms at 14V left
+// plugs not burning fuel completely; 4.0ms fixed dwell never did.
 const uint8_t TABLE_LEN = 8;
 const float dwell_v[TABLE_LEN] = { 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0 };
 const unsigned long dwell_us[TABLE_LEN] = {
-  4000UL, 4000UL, 4000UL, 3700UL, 3000UL, 2600UL, 2300UL, 2100UL
+  4000UL, 4000UL, 4000UL, 3700UL, 3300UL, 3000UL, 3000UL, 3000UL
 };
 
 // --- Dwell recovery: delay-then-dwell scheduling ---
@@ -129,6 +143,14 @@ const unsigned long dwell_us[TABLE_LEN] = {
 // by (predicted real pulse width - our actual required dwell), then dwell
 // for just currentDwellUs as before.
 //
+// 2026-10-30 RECALIBRATION: rebuilt from the 10-27/10-29 drive logs (new IGT
+// optocoupler wiring, ~13.9-14.1 V). Measured RawDwell medians per RPM bin
+// (n=29..369 below 1700 RPM; n=3..12 above) replace the old table up to 3249
+// RPM; the old points above 3300 RPM are kept but shifted down 290 us (the
+// offset seen consistently at 1000-3300 RPM) and forced non-increasing. The
+// table now holds the TRUE stock dwell: the ~200 us of ISR compute time
+// before Timer4 starts is subtracted separately in onIGTRising().
+// (Older notes on the previous table follow.)
 // predict_rpm[]/predict_dwell_us[] below is the calibration table (RPM
 // ascending), same structure as dwell_v[]/dwell_us[]. Sources:
 //   553-648 RPM   - very-low idle, 200-RPM-bucket averages with 282 and 346
@@ -142,14 +164,12 @@ const unsigned long dwell_us[TABLE_LEN] = {
 //                   and shows a slight uptick rather than continued
 //                   decline - left as measured rather than smoothed, but
 //                   worth re-verifying with more high-RPM samples later.
-#define PREDICT_TABLE_LEN 27
+#define PREDICT_TABLE_LEN 25
 const unsigned long predict_rpm[PREDICT_TABLE_LEN] = {
-  553, 648, 766, 888, 1051, 1296, 1496, 1702, 1899, 2090, 2298, 2502, 2687,
-  2896, 3103, 3271, 3497, 3696, 3901, 4124, 4355, 4482, 5129, 5357, 5506, 5730, 5942
+  553, 648, 748, 855, 940, 1046, 1141, 1260, 1439, 1588, 1812, 2170, 2658, 3249, 3497, 3696, 3901, 4124, 4355, 4482, 5129, 5357, 5506, 5730, 5942
 };
 const unsigned long predict_dwell_us[PREDICT_TABLE_LEN] = {
-  8536, 8033, 7649, 7418, 6718, 5971, 5687, 5355, 5148, 4937, 4709, 4563, 4399,
-  4293, 4295, 4259, 4262, 4263, 4218, 4195, 4085, 4136, 3760, 3680, 3564, 3583, 3628
+  8050, 7720, 7290, 7010, 6780, 6450, 6220, 5810, 5480, 5245, 4995, 4555, 4110, 3975, 3972, 3972, 3928, 3905, 3795, 3795, 3470, 3390, 3274, 3274, 3274
 };
 
 volatile unsigned long ctrlLastRiseTime = 0;  // control-path RPM tracking - separate from raw-log vars
@@ -161,8 +181,11 @@ volatile bool rpmHistoryValid = false;     // true once we have two real interva
 volatile int pendingCoilPin = 0;       // coil queued to start dwell when Timer4's delay elapses
 volatile bool dwellStartPending = false;
 
+volatile unsigned long coilOnStamp = 0;  // when beginDwell() energised the coil
+volatile bool coilOn = false;
 volatile unsigned long dwellCycleStartTime = 0;  // set at rising edge; used by the loop() safety backstop
 volatile unsigned int backstopMissCount = 0;     // counts times the backstop had to force a coil off
+#define SAFETY_MAX_COIL_ON_US 6000UL   // coil energised longer than this => forced off (max real dwell is 4000 us)
 #define SAFETY_MAX_CYCLE_US 18000UL  // rising-edge -> forced coil-off ceiling (delay + dwell), above worst-case idle numbers seen so far
 
 void validateSync() {
@@ -206,7 +229,7 @@ static uint32_t lastIGF = 0;
 
 volatile unsigned long ignore_igt_until = 0;
 #define IGT_MIN_DEBOUNCE_US 500   // tune: 150..500
-#define IGT_STABLE_VERIFY_US 120  // verify signal still high after N us
+#define IGT_STABLE_VERIFY_US 120  // (unused) verify signal still asserted after N us
 
 // --- Raw IGT logging (test mode) ---
 // Captures the REAL rise/fall of the stock IGT signal, completely separate
@@ -218,17 +241,18 @@ volatile unsigned long rawDwellUs = 0;       // most recent real fall - rise (st
 volatile unsigned long rawRpmForDwell = 0;   // RPM computed from the SAME two edges that bound rawDwellUs - trustworthy pairing, unlike a print-time snapshot
 volatile unsigned long rawFallTime = 0;      // absolute time of the most recent real IGT falling edge
 
+volatile unsigned long lastHeartBeat = 0;
+
 // How far our derived spark (coil-off) lands from the real stock IGT fall
 // - i.e. how close the dwell-recovery scheme is actually landing spark to
 // where the stock ECU intended it. Written from ISR(TIMER1_COMPA_vect).
 volatile unsigned long ourSparkTime = 0;  // absolute time our dwell ended (coil off / spark)
 
-// --- TEMPORARY: pin down the CalcDwell=4000 anomaly ---
-// Captures the exact raw ADC count and vbat value at the moment they're
-// handed to lookupDwellUs(), so we can see whether the input to that call
-// really matches what gets printed as VB. Remove once resolved.
-volatile int dbgRawADC = 0;
-volatile float dbgVbatArg = 0;
+// Diagnostics for the pre-reset investigation (logged, never used for control):
+volatile unsigned long lastAppliedDelayUs = 0;  // delay actually applied to the most recent accepted rising edge
+volatile unsigned int syncTimeoutCount = 0;     // times loop() dropped sync after edges stopped arriving. Not zeroed
+                                                // on sync loss, unlike the counters that get reset in that block
+                                              
 
 
 // Turns the given coil on and starts Timer1 for the actual charge duration.
@@ -254,6 +278,9 @@ void beginDwell(int coilPin) {
 
   TIMSK1 |= (1 << OCIE1A);
   TCCR1B = (1 << WGM12) | (1 << CS11);  // Start Timer1 with prescaler 8
+
+  coilOnStamp = microSeconds();  // after Timer1 is running, so it can't skew the dwell
+  coilOn = true;
 }
 
 // Predicts the stock ECU's real IGT pulse width (RawDwell) at a given RPM,
@@ -350,6 +377,15 @@ void onIGTRising(void) {
 #if !ENABLE_DWELL_DELAY
     delay = 0;  // data-collection build: always fire immediately
 #endif
+    // Everything above (float table lookup, RPM maths) takes ~200 us after
+    // the stamp 't' was taken, and Timer4 only starts counting after it, so
+    // the delay would land that much late. Charge the elapsed compute time
+    // against the delay.
+    {
+      unsigned long spent = microSeconds() - t;
+      delay = (delay > spent) ? (delay - spent) : 0;
+    }
+    lastAppliedDelayUs = delay;
 
     g_coil_trigger_active = true;
 
@@ -383,6 +419,13 @@ void onIGTRising(void) {
 
 
 //COP end
+// IGT now arrives through a PC817 optocoupler with a 4.7k pull-up on the Arduino
+// side: idle = HIGH, an active stock-ECU IGT pulse pulls the pin LOW. With
+// IGT_ACTIVE_LOW 1 the "rising" (dwell start) logic below runs on the pin's
+// FALLING edge and the "falling" (spark) logic on its RISING edge. Set to 0
+// for the old direct, non-inverted wiring.
+#define IGT_ACTIVE_LOW 1
+
 static uint8_t lastPINK = 0;
 
 ISR(PCINT2_vect) {
@@ -392,8 +435,13 @@ ISR(PCINT2_vect) {
 
   // ----- A10 (PK2) -----
   if (changed & (1 << 2)) {
-    if (current & (1 << 2)) {
-      // A10 is now HIGH (rising edge)
+#if IGT_ACTIVE_LOW
+    bool igtAsserted = !(current & (1 << 2));
+#else
+    bool igtAsserted = (current & (1 << 2));
+#endif
+    if (igtAsserted) {
+      // IGT just became active (start of stock dwell; "rising" in logical terms)
 #if CFG_RAW_IGT_LOG
       unsigned long rawNow = microSeconds();
       rawPrevRiseTime = rawRiseTime;
@@ -401,7 +449,7 @@ ISR(PCINT2_vect) {
 #endif
       onIGTRising();
     } else {
-      // A10 is now LOW (falling edge)
+      // IGT just became inactive (stock spark instant; "falling" in logical terms)
 #if CFG_RAW_IGT_LOG
       unsigned long fallNow = microSeconds();
       rawFallTime = fallNow;
@@ -432,8 +480,9 @@ ISR(PCINT2_vect) {
 
 #define PIN53_BIT (1 << 0)  // PB0
 
+static uint8_t lastPINB = 0;  // seeded in setup() before the interrupt is armed
+
 ISR(PCINT0_vect) {
-  static uint8_t lastPINB = 0;
   uint8_t current = PINB;
 
   uint8_t changed = current ^ lastPINB;
@@ -557,6 +606,8 @@ ISR(TIMER1_COMPA_vect) {
   // Clear compare flag
   TIFR1 |= (1 << OCF1A);
 
+  coilOn = false;
+
   if (!g_coil_trigger_active) {
     return;
   }
@@ -584,23 +635,49 @@ ISR(TIMER1_COMPA_vect) {
   startTimer3_us(500);
 }
 
-String getResetCause() {
-  uint8_t mcusr_val = MCUSR;  // Read MCUSR as early as possible
-  MCUSR = 0;                  // Clear MCUSR for the next reset detection
+// ---- Reset-cause capture ---------------------------------------------
+// Optiboot clears MCUSR before starting the sketch, but leaves the original
+// reset flags in GPIOR0 (raw MCUSR copy: PORF=b0 EXTRF=b1 BORF=b2 WDRF=b3
+// JTRF=b4). Grab both registers in .init3 - before main() and the Arduino
+// core init - into .noinit variables (not zeroed by the C runtime), then
+// clear MCUSR and kill any running watchdog right away.
+uint8_t g_gpior0AtBoot __attribute__((section(".noinit")));
+uint8_t g_mcusrAtBoot __attribute__((section(".noinit")));
 
-  if (mcusr_val & (1 << WDRF)) {
-    return "Watchdog Reset";
-  }
-  if (mcusr_val & (1 << BORF)) {
-    return "Brown-out Reset";
-  }
-  if (mcusr_val & (1 << EXTRF)) {
-    return "External Reset";
-  }
-  if (mcusr_val & (1 << PORF)) {
-    return "Power-on Reset";
-  }
-  return "Unknown Reset";  // Should ideally not happen if flags are caught
+// Warm-reset detection: .noinit RAM survives a reset but is random after a
+// real power-up. A valid magic therefore means "this boot is a reset".
+#define BOOT_MAGIC 0xB007CAFEUL
+uint32_t g_bootMagic __attribute__((section(".noinit")));
+uint8_t g_warmReset __attribute__((section(".noinit")));
+
+void captureResetCause(void) __attribute__((naked, used, section(".init3")));
+void captureResetCause(void) {
+  g_gpior0AtBoot = GPIOR0;
+  g_mcusrAtBoot = MCUSR;
+  GPIOR0 = 0;  // so a stale value can't be reported after the next reset
+  g_warmReset = (g_bootMagic == BOOT_MAGIC);
+  g_bootMagic = BOOT_MAGIC;
+  MCUSR = 0;
+  wdt_disable();
+}
+
+String getResetCause() {
+  uint8_t flags = g_gpior0AtBoot ? g_gpior0AtBoot : g_mcusrAtBoot;
+  String cause = "";
+
+  if (flags & (1 << PORF))  cause += "Power-on ";
+  if (flags & (1 << EXTRF)) cause += "External ";
+  if (flags & (1 << BORF))  cause += "Brown-out ";
+  if (flags & (1 << WDRF))  cause += "Watchdog ";
+  if (flags & (1 << JTRF))  cause += "JTAG ";
+  if (cause.length() == 0)  cause = "Unknown ";
+
+  cause += "(GPIOR0=0x";
+  cause += String(g_gpior0AtBoot, HEX);
+  cause += ", MCUSR=0x";
+  cause += String(g_mcusrAtBoot, HEX);
+  cause += ")";
+  return cause;
 }
 
 void setupTimer3() {
@@ -635,28 +712,44 @@ void setupTimer4() {
   TIFR4 |= (1 << OCF4A);
 }
 
-int startup = 0;
+// --- Reset buzzer (active buzzer on pin 52 = PB1, via 100R) ---
+// setup() only arms it (one port write + two stores); loop() does the timing,
+// so the startup path is not delayed. 5 beeps = 10 on/off steps.
+#define BUZZER_BIT (1 << PB1)
+#define BUZZER_BEEPS 5
+#define BUZZER_STEP_US 200000UL  // 200 ms on, 200 ms off
+uint8_t buzzerStepsLeft = 0;
+unsigned long buzzerLastStep = 0;
 
 void setup(void) {
-  //wdt_disable();
+  // MCUSR/WDT already handled in captureResetCause() (.init3)
+
+  // Fresh re-sync after any reset (some values survive a non-full restart)
+  cli();
+  syncState = WAITING_FOR_EDGE;
+  validEdgeCount = 0;
+  g_coil_trigger_active = false;
+  dwellStartPending = false;
+  TCCR1B = 0;  // stop dwell timer until configured below
+  TCCR4B = 0;  // stop delay timer
+  sei();
 
   pinMode(7, OUTPUT);
 
   pinMode(SYNC_STATE_IND, OUTPUT);
 
-  // --- A10 (PK2) = IGT input ---
-  DDRK &= ~(1 << 2);          // input
-  PCMSK2 |= (1 << PCINT18);   // enable PCINT for A10
-  PCICR |= (1 << PCIE2);      // enable PCINT for PORTK
+  DDRB |= BUZZER_BIT;  // pin 52 output, low
+  PORTB &= ~BUZZER_BIT;
 
-  // --- Pin 53 (PB0) = SYNC input ---
-  PCICR |= (1 << PCIE0);      // enable PCINT for PORTB
-  PCMSK0 |= (1 << PCINT0);    // enable PCINT for pin 53
+  // --- A10 (PK2) = IGT input ---
+  DDRK &= ~(1 << 2);          // input (external 4.7k pull-up, PC817 pulls it low)
+  // (pin-change interrupts for IGT and SYNC are enabled at the END of setup(),
+  //  once the clock and timers exist - see below)
 
   String resetCauseString = getResetCause();  // Get the String object
   const char *resetCauseChar = resetCauseString.c_str();
 
-  simpletx("Last Reset Cause: ");
+  simpletx("Reset cause: ");
   simpletx(resetCauseChar);
   simpletx("\n\n\n");
 
@@ -698,29 +791,72 @@ void setup(void) {
   setupTimer3();
   setupTimer4();
 
-  while(startup < 15){
-      digitalWrite(7, HIGH);
-      delay2(100);
-      digitalWrite(7, LOW);
-      delay2(100);
-      startup++;
+  // Start-up fix: every timestamp the loop() timeouts compare against is stamped
+  // NOW, against the running clock. Before this, a SYNC edge during setup() was
+  // stamped with the pre-init2() clock, which could be "ahead" of the real clock
+  // a moment later and made the 60 s idle test fire on the first loop() pass
+  // ("Entering sleep..." 7 ms after a reset).
+  {
+    unsigned long now = microSeconds();
+    cli();
+    lastEdgeTime = now;
+    last_igt_time = now;
+    ignore_igt_until = 0;
+    ctrlLastRiseTime = 0;
+    lastHeartBeat = now;
+    lastLogTime = now;
+    lastBatCheck = now;
+    sei();
   }
 
-  //wdt_enable(WDTO_250MS);
+  // Only now arm the input interrupts. Seed the "previous pin state" copies from
+  // the real levels and drop any edge flagged while we were still booting.
+  lastPINK = PINK;
+  lastPINB = PINB;
+  PCIFR = (1 << PCIF0) | (1 << PCIF2);
+  PCMSK2 |= (1 << PCINT18);  // A10 = IGT
+  PCICR |= (1 << PCIE2);
+  PCMSK0 |= (1 << PCINT0);   // pin 53 = SYNC
+  PCICR |= (1 << PCIE0);
+
+  if (g_warmReset) {
+    PORTB |= BUZZER_BIT;                      // first beep starts now
+    buzzerStepsLeft = BUZZER_BEEPS * 2 - 1;   // remaining toggles: off,on,...,off
+    buzzerLastStep = microSeconds();
+  }
+
+  wdt_enable(WDTO_250MS);
 
 } /* void setup (void) */
 
 volatile bool syncIsLit = false;
 
-volatile unsigned long lastBatCheck = 0;
-
-volatile unsigned long lastHeartBeat = 0;
-
 #define CFG_SERIAL_TX 1
+
+// 32-bit stamps written from ISRs: read them with interrupts off so the loop
+// can never see a half-updated value (a torn read can be off by ~65 ms and
+// would make the elapsed-time tests below misfire).
+static inline unsigned long readStamp(volatile unsigned long &v) {
+  uint8_t s = SREG;
+  cli();
+  unsigned long x = v;
+  SREG = s;
+  return x;
+}
 
 void loop(void) {
 
+  if (buzzerStepsLeft && elapsedMicroseconds(buzzerLastStep) >= BUZZER_STEP_US) {
+    buzzerLastStep = microSeconds();
+    PORTB ^= BUZZER_BIT;
+    buzzerStepsLeft--;
+  }
+
   if (elapsedMicroseconds(lastHeartBeat) > 500000) {
+
+    // Stamp at the START of the interval, not after the (slow) serial print,
+    // so the LED toggles every 500 ms no matter how long printing takes.
+    lastHeartBeat = microSeconds();
 
     syncIsLit = !syncIsLit;
 
@@ -735,8 +871,15 @@ void loop(void) {
     } else {
       digitalWrite(7, LOW);
     }
+  }
 
 #if (CFG_SERIAL_TX == 1)
+
+  if (elapsedMicroseconds(lastLogTime) > LOG_INTERVAL_US) {
+
+    // Stamp before printing so the period is start-to-start (~LOG_INTERVAL_US),
+    // not LOG_INTERVAL_US plus however long the print takes.
+    lastLogTime = microSeconds();
 
 #if CFG_RAW_IGT_LOG
     // Snapshot ISR-written values atomically (they're touched from
@@ -746,6 +889,14 @@ void loop(void) {
     unsigned long rpm = rawRpmForDwell;  // paired to dwellSample - see ISR comment
     unsigned long fallSample = rawFallTime;
     unsigned long sparkSample = ourSparkTime;
+    unsigned long delaySample = lastAppliedDelayUs;
+    int stateSample = (int)syncState;
+    int rejSample = (int)igtCountRejected;
+    int deadSample = (int)igtCountDeadTime;
+    int missSample = (int)igtcountmiss;
+    int unsSample = (int)igtWhileUnsynced;
+    int backSample = (int)backstopMissCount;
+    int tmoSample = (int)syncTimeoutCount;
     sei();
 
     // How far our derived spark lands from the real stock IGT fall.
@@ -762,13 +913,24 @@ void loop(void) {
     simpletx(inttochar(dwellSample, myBuffer, sizeof(myBuffer)));
     simpletx(", CalcDwell: ");
     simpletx(inttochar(currentDwellUs, myBuffer, sizeof(myBuffer)));
-    simpletx(", ADCraw: ");
-    simpletx(inttochar(dbgRawADC, myBuffer, sizeof(myBuffer)));
-    simpletx(", VBatArg: ");
-    simpletx(format(dbgVbatArg * 1000.0f));
-    simpletx(", SparkDeltaUs: ");
+    simpletx(", SparkDeltaUs: ");  // +early / -late vs the stock IGT fall
     simpletx(inttochar((int)sparkDeltaUs, myBuffer, sizeof(myBuffer)));
-    simpletx(" (+early/-late)");
+    simpletx(", Dly: ");  // delay applied to the latest accepted rising edge
+    simpletx(inttochar((int)delaySample, myBuffer, sizeof(myBuffer)));
+    simpletx(", St: ");  // syncState enum value (0 = WAITING_FOR_EDGE)
+    simpletx(inttochar(stateSample, myBuffer, sizeof(myBuffer)));
+    simpletx(", Rej: ");
+    simpletx(inttochar(rejSample, myBuffer, sizeof(myBuffer)));
+    simpletx(", Dead: ");
+    simpletx(inttochar(deadSample, myBuffer, sizeof(myBuffer)));
+    simpletx(", Miss: ");  // overlap -> forced resync events
+    simpletx(inttochar(missSample, myBuffer, sizeof(myBuffer)));
+    simpletx(", Uns: ");
+    simpletx(inttochar(unsSample, myBuffer, sizeof(myBuffer)));
+    simpletx(", Back: ");
+    simpletx(inttochar(backSample, myBuffer, sizeof(myBuffer)));
+    simpletx(", Tmo: ");  // sync-timeout drops; Rej/Dead/Miss/Uns are zeroed when this fires
+    simpletx(inttochar(tmoSample, myBuffer, sizeof(myBuffer)));
     simpletx("\n");
 
 #else
@@ -806,10 +968,9 @@ void loop(void) {
 
 #endif
 
-#endif
+  }  // log interval
 
-    lastHeartBeat = microSeconds();
-  }
+#endif
 
   if (PORTG & (1 << PG5)) {
     if (elapsedMicroseconds(lastIGF) > 20000) {  // >2ms HIGH
@@ -823,9 +984,21 @@ void loop(void) {
   // Should essentially never trigger in normal operation - if it does,
   // that's the signal something upstream (a missed edge, a stuck timer)
   // needs attention, not just a routine miss.
-  if (g_coil_trigger_active) {
-    if (elapsedMicroseconds(dwellCycleStartTime) > SAFETY_MAX_CYCLE_US) {
+  cli();
+  // coilOn is only cleared by the Timer1 ISR and the backstop; the miss handler
+  // and sync-timeout block drop the pins without touching it, so also require a
+  // coil pin to actually be high before counting it as "left on".
+  bool coilOnSample = coilOn && ((PORTC & ((1 << PC7) | (1 << PC5) | (1 << PC3))) || (PORTD & (1 << PD7)));
+  unsigned long coilOnStampSample = coilOnStamp;
+  unsigned long cycleStartSample = dwellCycleStartTime;
+  bool trigSample = g_coil_trigger_active;
+  sei();
+
+  if ((coilOnSample && elapsedMicroseconds(coilOnStampSample) > SAFETY_MAX_COIL_ON_US) ||
+      (trigSample && elapsedMicroseconds(cycleStartSample) > SAFETY_MAX_CYCLE_US)) {
+    {
       cli();
+      coilOn = false;
       PORTC &= ~((1 << PC7) | (1 << PC5) | (1 << PC3));
       PORTD &= ~(1 << PD7);
       TCCR1B = 0;
@@ -842,11 +1015,6 @@ void loop(void) {
   if (elapsedMicroseconds(lastBatCheck) > 10000) {
     updateBatteryFiltered();
 
-#if CFG_RAW_IGT_LOG
-    dbgRawADC = analogRead(A3);
-    dbgVbatArg = vbatt_filtered;
-#endif
-
     cli();
     float dwell = lookupDwellUs(vbatt_filtered);  // microseconds
     currentDwellUs = dwell;
@@ -856,9 +1024,10 @@ void loop(void) {
   }
 
   if (syncState != WAITING_FOR_EDGE) {
-    if ((elapsedMicroseconds(lastEdgeTime) > 500000) && (elapsedMicroseconds(last_igt_time) > 1000000)) {  // 0.5 sec && 1 sec
+    if ((elapsedMicroseconds(readStamp(lastEdgeTime)) > 500000) && (elapsedMicroseconds(readStamp(last_igt_time)) > 1000000)) {  // 0.5 sec && 1 sec
       cli();
       syncState = WAITING_FOR_EDGE;
+      syncTimeoutCount++;
       validEdgeCount = 0;
       igtcountmiss = 0;
       synccount = 0;
@@ -878,15 +1047,46 @@ void loop(void) {
   }
 
   if (syncState == WAITING_FOR_EDGE) {
-    if (elapsedMicroseconds(lastEdgeTime) > 60000000) {
+    if (elapsedMicroseconds(readStamp(lastEdgeTime)) > 60000000UL) {
       simpletx("Entering sleep...\n");
-      //wdt_disable(); 
-      system_sleep();  //system PowerDown mode to save power
-      //wdt_enable(WDTO_250MS); 
+      txFlush();  // TX is interrupt-driven now; let the text out before the UART stops in power-down
+
+      cli();
+      // Re-check: a SYNC edge may have arrived during the flush. Sleeping
+      // anyway would park the CPU (and halt Timers 1/3/4) in a SYNCED state.
+      if (syncState == WAITING_FOR_EDGE) {
+        // Park every output low and stop every timer first - power-down
+        // freezes the timers, which would leave IGF/coils stuck wherever they were.
+        PORTC &= ~((1 << PC7) | (1 << PC5) | (1 << PC3));
+        PORTD &= ~(1 << PD7);
+        PORTG &= ~(1 << PG5);
+        TCCR1B = 0;
+        TCCR4B = (1 << WGM42);
+        TIMSK4 &= ~(1 << OCIE4A);
+        stopTimer3();
+        dwellStartPending = false;
+        g_coil_trigger_active = false;
+
+        wdt_disable();
+        system_sleep();  // enables interrupts itself, returns when a pin change wakes us
+        wdt_enable(WDTO_250MS);
+
+        // Timer2 (microSeconds) is frozen in power-down, so the 60 s idle
+        // window would still read as expired and the loop would go straight
+        // back to sleep after every wake edge - heartbeat/sync LEDs frozen,
+        // WDT off. Restart the window from "now" instead.
+        cli();
+        lastEdgeTime = microSeconds();
+        lastHeartBeat = lastEdgeTime;
+        lastLogTime = lastEdgeTime;
+        lastBatCheck = lastEdgeTime;
+        last_igt_time = lastEdgeTime;
+      }
+      sei();
     }
   }
-  
-  //wdt_reset();
+
+  wdt_reset();
 } /* loop (void) */
 
 
@@ -994,17 +1194,67 @@ unsigned long batteryVoltage(void) {
   return ((unsigned long)vin / 100) * 100;  //make last digit to be 0
 }
 
+// --- Interrupt-driven serial TX ---------------------------------------------
+// simpletx() copies the text into a ring buffer and returns; the USART0 data-
+// register-empty interrupt sends it in the background. loop() therefore no
+// longer sits waiting on the UART (the coil safety backstop and the sync-timeout
+// check both live in loop()). Bytes are copied, so callers can reuse myBuffer /
+// format()'s buffer straight away.
+// TX_BUF_SIZE must stay 256: head/tail are uint8_t and wrap naturally at 256.
+// Usable capacity is 255 bytes (one slot stays free to tell full from empty) -
+// enough for a whole log line, which drains in ~37 ms at 38400.
+#define TX_BUF_SIZE 256
+static volatile uint8_t txBuf[TX_BUF_SIZE];
+static volatile uint8_t txHead = 0;  // next slot simpletx() writes (main code only)
+static volatile uint8_t txTail = 0;  // next slot to send (the ISR, or simpletx() itself while interrupts are off)
+
+ISR(USART0_UDRE_vect) {
+  uint8_t t = txTail;
+  if (t == txHead) {  // nothing left to send (also covers a spurious extra interrupt)
+    UCSR0B &= ~(1 << UDRIE0);
+    return;
+  }
+  UDR0 = txBuf[t];
+  txTail = (uint8_t)(t + 1);
+  // clear TXC (write-one-to-clear) so txFlush() can tell when the last byte has left
+  UCSR0A = (UCSR0A & ((1 << U2X0) | (1 << MPCM0))) | (1 << TXC0);
+  if (txTail == txHead) UCSR0B &= ~(1 << UDRIE0);
+}
+
 void simpletx(char *string) {
-  if (UCSR0B != (1 << TXEN0)) {  //do we need to init the uart?
+  if (!(UCSR0B & (1 << TXEN0))) {  // do we need to init the uart?
     UBRR0H = (unsigned char)(myubbr >> 8);
     UBRR0L = (unsigned char)myubbr;
-    UCSR0B = (1 << TXEN0);   //Enable transmitter
-    UCSR0C = (3 << UCSZ00);  //N81
+    UCSR0B = (1 << TXEN0);   // enable transmitter; UDRIE0 is switched on/off as data arrives
+    UCSR0C = (3 << UCSZ00);  // N81
   }
   while (*string) {
-    while (!(UCSR0A & (1 << UDRE0)))
-      ;
-    UDR0 = *string++;  //send the data
+    uint8_t next = (uint8_t)(txHead + 1);
+    while (next == txTail) {  // buffer full
+      if (SREG & (1 << SREG_I)) {
+        // interrupts are on: the UDRE interrupt is draining it, just wait
+      } else if (UCSR0A & (1 << UDRE0)) {
+        // interrupts are off, so the ISR can't run: push one byte out ourselves
+        UDR0 = txBuf[txTail];
+        txTail = (uint8_t)(txTail + 1);
+        UCSR0A = (UCSR0A & ((1 << U2X0) | (1 << MPCM0))) | (1 << TXC0);
+      }
+    }
+    txBuf[txHead] = (uint8_t)*string++;
+    txHead = next;
+    UCSR0B |= (1 << UDRIE0);  // make sure the sender is running
+  }
+}
+
+// Waits (bounded) until everything queued has physically left the UART. Needed
+// before power-down sleep, which would otherwise cut the text off mid-send.
+void txFlush(void) {
+  unsigned long start = microSeconds();
+  while (txHead != txTail) {
+    if (elapsedMicroseconds(start) > 150000UL) return;
+  }
+  while (!(UCSR0A & (1 << TXC0))) {  // last byte may still be shifting out
+    if (elapsedMicroseconds(start) > 150000UL) return;
   }
 }
 

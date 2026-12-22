@@ -27,6 +27,29 @@
 // code stays in place either way; this just short-circuits it to delay=0.
 // CURRENTLY 1 - delay enabled, per the drive log this table was built from.
 #define ENABLE_DWELL_DELAY 1
+// Trial: end the dwell (coil off = spark) on the stock IGT release edge, i.e. exactly where the
+// stock ECU intended the spark, instead of when our predicted-dwell timer expires. Timer1 stays
+// armed as a backstop at (dwell + EDGE_BACKSTOP_EXTRA_US), so a stuck/long IGT can't over-dwell
+// the coil. Set ENABLE_EDGE_FIRE 0 for the old timer-only behaviour (spark at assert + predicted dwell).
+// Actual coil-on time becomes (stock width - delay): up to EDGE_BACKSTOP_EXTRA_US above the table
+// dwell when the stock pulse is longer than predicted. Set EXTRA to 0 to keep the strict ceiling
+// (the spark is then early on those cycles, as before).
+#define ENABLE_EDGE_FIRE 1
+#define EDGE_BACKSTOP_EXTRA_US 1000UL  // Timer1 backstop = dwell (+ early start below) + this, ceiling below
+#define EDGE_DWELL_CEIL_US 4500UL      // absolute ceiling for the backstop
+// Start the dwell this much EARLIER than "predicted width - dwell" so a stock pulse that runs
+// shorter than the table (seen at ~14 V) still gives a full charge; trimmed so that
+// dwell + early start never exceeds EDGE_EARLY_MAX_DWELL_US. The release edge still ends the
+// dwell, so this only lengthens the charge, never moves the spark.
+#define EDGE_START_EARLY_US 500UL
+#define EDGE_EARLY_MAX_DWELL_US 4000UL
+
+// IGT input polarity on A10 (PK2).
+//   0 = direct, non-inverted wiring: the pin goes HIGH while the stock IGT is active.
+//   1 = inverted through the PC817 optocoupler with a 4.7k pull-up: idle HIGH, an active
+//       stock IGT pulls the pin LOW, so the dwell-start logic runs on the pin's FALLING
+//       edge and the spark logic on its RISING edge.
+#define IGT_ACTIVE_LOW 0
 
 volatile unsigned long timer2_overflow_count;
 
@@ -72,8 +95,10 @@ unsigned long elapsedMicroseconds(unsigned long startMicroSeconds) {
 
 char intBuffer[12];
 
-int gtcount = 0;
-int allgtcount = 0;
+// Written in the PCINT2 ISR, read by the log in loop(): volatile + unsigned so the
+// counts don't tear and don't go negative past 32767 (reached in minutes at speed).
+volatile unsigned int gtcount = 0;     // IGT edges accepted and acted on
+volatile unsigned int allgtcount = 0;  // every IGT 'rising' (asserted) edge seen, before any filtering
 volatile unsigned long lastBatCheck = 0;
 
 volatile unsigned long lastLogTime = 0;
@@ -143,14 +168,10 @@ const unsigned long dwell_us[TABLE_LEN] = {
 // by (predicted real pulse width - our actual required dwell), then dwell
 // for just currentDwellUs as before.
 //
-// 2026-10-30 RECALIBRATION: rebuilt from the 10-27/10-29 drive logs (new IGT
-// optocoupler wiring, ~13.9-14.1 V). Measured RawDwell medians per RPM bin
-// (n=29..369 below 1700 RPM; n=3..12 above) replace the old table up to 3249
-// RPM; the old points above 3300 RPM are kept but shifted down 290 us (the
-// offset seen consistently at 1000-3300 RPM) and forced non-increasing. The
-// table now holds the TRUE stock dwell: the ~200 us of ISR compute time
-// before Timer4 starts is subtracted separately in onIGTRising().
-// (Older notes on the previous table follow.)
+// 2026-12-13: the 2026-10-30 recalibration (built from the optocoupler-era logs, plus the
+// ISR compute-time subtraction in onIGTRising()) is REVERTED now that the optocoupler is
+// gone - this is the original table, calibrated on the direct IGT connection, which
+// landed spark within ~+20 us of the stock fall.
 // predict_rpm[]/predict_dwell_us[] below is the calibration table (RPM
 // ascending), same structure as dwell_v[]/dwell_us[]. Sources:
 //   553-648 RPM   - very-low idle, 200-RPM-bucket averages with 282 and 346
@@ -164,12 +185,12 @@ const unsigned long dwell_us[TABLE_LEN] = {
 //                   and shows a slight uptick rather than continued
 //                   decline - left as measured rather than smoothed, but
 //                   worth re-verifying with more high-RPM samples later.
-#define PREDICT_TABLE_LEN 25
+#define PREDICT_TABLE_LEN 27
 const unsigned long predict_rpm[PREDICT_TABLE_LEN] = {
-  553, 648, 748, 855, 940, 1046, 1141, 1260, 1439, 1588, 1812, 2170, 2658, 3249, 3497, 3696, 3901, 4124, 4355, 4482, 5129, 5357, 5506, 5730, 5942
+  553, 648, 766, 888, 1051, 1296, 1496, 1702, 1899, 2090, 2298, 2502, 2687, 2896, 3103, 3271, 3497, 3696, 3901, 4124, 4355, 4482, 5129, 5357, 5506, 5730, 5942
 };
 const unsigned long predict_dwell_us[PREDICT_TABLE_LEN] = {
-  8050, 7720, 7290, 7010, 6780, 6450, 6220, 5810, 5480, 5245, 4995, 4555, 4110, 3975, 3972, 3972, 3928, 3905, 3795, 3795, 3470, 3390, 3274, 3274, 3274
+  8536, 8033, 7649, 7418, 6718, 5971, 5687, 5355, 5148, 4937, 4709, 4563, 4399, 4293, 4295, 4259, 4262, 4263, 4218, 4195, 4085, 4136, 3760, 3680, 3564, 3583, 3628
 };
 
 volatile unsigned long ctrlLastRiseTime = 0;  // control-path RPM tracking - separate from raw-log vars
@@ -178,6 +199,7 @@ volatile unsigned long prevRpm = 0;        // currentRpm from one cycle earlier,
 volatile bool rpmHistoryValid = false;     // true once we have two real intervals to compare
 #define RPM_LAG_COMPENSATION_DIVISOR 2     // project half the last cycle's RPM delta forward; tune later with real acceleration data
 
+volatile int activeCoilPin = 0;        // coil actually energised by beginDwell(); fire/backstop switch THIS one off
 volatile int pendingCoilPin = 0;       // coil queued to start dwell when Timer4's delay elapses
 volatile bool dwellStartPending = false;
 
@@ -227,13 +249,18 @@ volatile unsigned int igtWhileUnsynced = 0;
 
 static uint32_t lastIGF = 0;
 
-volatile unsigned long ignore_igt_until = 0;
+// Dead-time window after an accepted IGT edge: delay + dwell + 300 us. Stored as a
+// LENGTH, not an absolute deadline, and tested with unsigned subtraction
+// ((t - lastDwellRequestMicros) <= ignoreWindowUs) so it is correct across the
+// 32-bit microSeconds() wrap every 71.58 min. The old "t <= deadline" test
+// rejected every IGT after a wrap that fell between the deadline and the next edge.
+volatile unsigned long ignoreWindowUs = 0;
 #define IGT_MIN_DEBOUNCE_US 500   // tune: 150..500
 #define IGT_STABLE_VERIFY_US 120  // (unused) verify signal still asserted after N us
 
 // --- Raw IGT logging (test mode) ---
 // Captures the REAL rise/fall of the stock IGT signal, completely separate
-// from the control-path variables above (lastEdgeMicros, ignore_igt_until,
+// from the control-path variables above (lastEdgeMicros, ignoreWindowUs,
 // etc.) so this instrumentation can never influence firing behaviour.
 volatile unsigned long rawRiseTime = 0;      // time of most recent rising edge
 volatile unsigned long rawPrevRiseTime = 0;  // time of the rising edge before that (for RPM)
@@ -246,7 +273,61 @@ volatile unsigned long lastHeartBeat = 0;
 // How far our derived spark (coil-off) lands from the real stock IGT fall
 // - i.e. how close the dwell-recovery scheme is actually landing spark to
 // where the stock ECU intended it. Written from ISR(TIMER1_COMPA_vect).
+volatile unsigned int lastActualDwellUs = 0;  // measured coil-on time of the most recent spark (us)
 volatile unsigned long ourSparkTime = 0;  // absolute time our dwell ended (coil off / spark)
+
+// ---- Fast event recorder ----------------------------------------------------
+// Keeps the last REC_LEN IGT/spark events in RAM (written from the ISRs, ~3 us each)
+// and dumps them over serial when RPM collapses (or sync/firing faults occur), so a
+// stall can be seen event by event instead of one sample per log interval.
+//   R = IGT asserted ("rising"): code 0 handled, 1 unsynced, 2 debounced, 3 dead-time,
+//       4 miss (coil still active -> forced resync); dly = delay applied
+//   F = IGT released ("falling", the stock spark instant)
+//   S = our spark (coil off): code = coil number 1..4; dly = dwell used
+// Dump: one 'Key: value' line per ignition cycle (C = cycle number vs trigger, T = assert time vs
+// trigger in ms, Width = stock IGT pulse, Dly/Dwell = what we applied, SparkAfterRise = assert->our
+// spark, SparkDelta = stock fall - our spark (+early/-late), Coil 1..4), then SUM and 'REC: end'.
+// Set REC_ENABLE 0 to compile the whole thing out.
+#define REC_ENABLE 1
+#define REC_LEN 64                   // must be a power of two (<= 128)
+#define REC_POST_EVENTS 12           // events still recorded after the trigger before the dump
+#define REC_POST_TIMEOUT_US 400000UL // ...or this long, whichever comes first (a dead engine records none)
+#define REC_SAMPLE_US 50000UL        // RPM sampling period for the drop detector
+#define REC_HIST 6                   // samples in the drop window (6 x 50 ms = 300 ms)
+#define REC_MIN_RPM 600              // only trigger if RPM was at least this inside the window
+#define REC_DROP_PCT 35              // trigger when RPM falls this % below the window maximum
+#define REC_REARM_US 5000000UL       // quiet time after a dump
+#define REC_ARM_DELAY_US 3000000UL   // no triggers for this long after boot
+#define REC_TRIG_ON_FAULT 1          // also trigger on a new Tmo / Miss / Back count
+
+#if REC_ENABLE
+struct EvRec {
+  uint32_t t;
+  uint16_t rpm;
+  uint16_t dly;
+  uint8_t kind;
+  uint8_t code;
+};
+EvRec evRing[REC_LEN];
+volatile uint8_t evHead = 0;      // next slot to write
+volatile uint16_t evSeq = 0;      // total events recorded (wraps; only differences are used)
+volatile bool evFrozen = false;   // set while a dump is reading the ring
+unsigned long recHoldoffStart = 0, recHoldoffUs = 0;  // trigger holdoff (boot / after a dump); set in setup()
+
+// Called from ISRs only (interrupts are already off there, so no locking needed).
+static inline void recEvent(uint32_t t, uint8_t kind, uint8_t code, uint16_t rpm, uint16_t dly) {
+  if (evFrozen) return;
+  uint8_t h = evHead;
+  EvRec &e = evRing[h];
+  e.t = t;
+  e.kind = kind;
+  e.code = code;
+  e.rpm = rpm;
+  e.dly = dly;
+  evHead = (uint8_t)((h + 1) & (REC_LEN - 1));
+  evSeq++;
+}
+#endif
 
 // Diagnostics for the pre-reset investigation (logged, never used for control):
 volatile unsigned long lastAppliedDelayUs = 0;  // delay actually applied to the most recent accepted rising edge
@@ -255,10 +336,86 @@ volatile unsigned int syncTimeoutCount = 0;     // times loop() dropped sync aft
                                               
 
 
+// Firing order successor: 1-3-4-2.
+int nextInFiringOrder(int coilPin) {
+  if (coilPin == COIL_4_PIN) return COIL_2_PIN;
+  if (coilPin == COIL_3_PIN) return COIL_4_PIN;
+  if (coilPin == COIL_2_PIN) return COIL_1_PIN;
+  if (coilPin == COIL_1_PIN) return COIL_3_PIN;
+  return nextCoilToFire;  // unknown pin: leave the queue alone
+}
+
+// Drives the given coil pin low (any other value is ignored).
+static inline void coilPinLow(int coilPin) {
+  if (coilPin == COIL_1_PIN) PORTC &= ~(1 << PC7);       // Pin 30
+  else if (coilPin == COIL_3_PIN) PORTC &= ~(1 << PC5);  // Pin 32
+  else if (coilPin == COIL_4_PIN) PORTC &= ~(1 << PC3);  // Pin 34
+  else if (coilPin == COIL_2_PIN) PORTD &= ~(1 << PD7);  // Pin 38
+}
+
+// True if the given coil pin is currently driven high.
+static inline bool coilPinIsHigh(int coilPin) {
+  if (coilPin == COIL_1_PIN) return PORTC & (1 << PC7);
+  if (coilPin == COIL_3_PIN) return PORTC & (1 << PC5);
+  if (coilPin == COIL_4_PIN) return PORTC & (1 << PC3);
+  if (coilPin == COIL_2_PIN) return PORTD & (1 << PD7);
+  return false;
+}
+
+// Ends the active dwell: coil off (= spark), advance the firing order, return the fake IGF.
+// Called from ISR(TIMER1_COMPA_vect) (timer / backstop) and from the IGT release edge in
+// ISR(PCINT2_vect). Interrupt context only; the caller has already stopped Timer1 and cleared coilOn.
+// It switches off the coil that beginDwell() actually energised (activeCoilPin), not whatever
+// nextCoilToFire says now, so the queue can never make us drop the wrong pin and leave a coil on.
+void fireActiveCoil(void) {
+  unsigned long nowFire = microSeconds();
+#if CFG_RAW_IGT_LOG
+  ourSparkTime = nowFire;
+#endif
+  {
+    unsigned long on = nowFire - coilOnStamp;
+    lastActualDwellUs = (unsigned int)(on > 65535UL ? 65535UL : on);
+  }
+
+  int fired = activeCoilPin;
+  if (fired == 0) {
+    // Nothing recorded as energised: be safe and drop every coil.
+    PORTC &= ~((1 << PC7) | (1 << PC5) | (1 << PC3));
+    PORTD &= ~(1 << PD7);
+  } else {
+    coilPinLow(fired);
+    nextCoilToFire = nextInFiringOrder(fired);
+  }
+  activeCoilPin = 0;
+
+  g_coil_trigger_active = false;  // Mark trigger as inactive
+
+  startTimer3_us(500);
+
+#if REC_ENABLE
+  {
+    uint8_t firedCoil = (fired == COIL_1_PIN) ? 1 : (fired == COIL_3_PIN) ? 3 : (fired == COIL_4_PIN) ? 4 : (fired == COIL_2_PIN) ? 2 : 0;
+    unsigned long on = microSeconds() - coilOnStamp;  // measured coil-on time (the dwell actually delivered)
+    recEvent(microSeconds(), 'S', firedCoil, (uint16_t)currentRpm, (uint16_t)(on > 65535UL ? 65535UL : on));
+  }
+#endif
+}
+
 // Turns the given coil on and starts Timer1 for the actual charge duration.
 // Called either immediately from onIGTRising() (delay == 0) or from
 // ISR(TIMER4_COMPA_vect) once the scheduled delay has elapsed.
+bool igtPinAsserted(void);  // defined further down, after the PCINT2 setup
+
+// How much earlier than "predicted width - dwell" the dwell is started (see EDGE_START_EARLY_US).
+static inline unsigned long edgeEarlyStartUs(void) {
+  unsigned long d = currentDwellUs;
+  if (d >= EDGE_EARLY_MAX_DWELL_US) return 0;
+  unsigned long room = EDGE_EARLY_MAX_DWELL_US - d;
+  return (room < EDGE_START_EARLY_US) ? room : EDGE_START_EARLY_US;
+}
+
 void beginDwell(int coilPin) {
+  activeCoilPin = coilPin;  // remembered so the spark/backstop switch off exactly this coil
   if (coilPin == COIL_1_PIN) {
     PORTC |= (1 << PC7);  // Pin 30 HIGH
   } else if (coilPin == COIL_3_PIN) {
@@ -269,7 +426,20 @@ void beginDwell(int coilPin) {
     PORTD |= (1 << PD7);  // Pin 38 HIGH
   }
 
+#if ENABLE_EDGE_FIRE
+  // Backstop; normally the IGT release ends the dwell first. If the stock pulse has already ended
+  // (late delayed start), no release edge is coming, so use the plain dwell.
+  bool igtStillAsserted = igtPinAsserted();
+  unsigned long backstopUs = currentDwellUs;
+  if (igtStillAsserted) {
+    backstopUs += edgeEarlyStartUs() + EDGE_BACKSTOP_EXTRA_US;
+    if (backstopUs > EDGE_DWELL_CEIL_US) backstopUs = EDGE_DWELL_CEIL_US;
+    if (backstopUs < currentDwellUs) backstopUs = currentDwellUs;
+  }
+  uint16_t ocr = (backstopUs * 2) - 1;
+#else
   uint16_t ocr = (currentDwellUs * 2) - 1;
+#endif
 
   TCCR1B = 0;
   TCNT1 = 0;  // Reset Timer1 count
@@ -344,7 +514,7 @@ void onIGTRising(void) {
     return;  // too early
   }
 
-  if (t <= ignore_igt_until) {
+  if ((t - lastDwellRequestMicros) <= ignoreWindowUs) {
     igtCountDeadTime++;
     return;
   }
@@ -372,19 +542,16 @@ void onIGTRising(void) {
     dwellCycleStartTime = t;
 
     unsigned long predicted = predictedRawDwellUs(projectedRpm(currentRpm, prevRpm, rpmHistoryValid));
+#if ENABLE_EDGE_FIRE
+    unsigned long target = currentDwellUs + edgeEarlyStartUs();  // charge a bit longer than the table dwell; the IGT release still sets the spark
+    unsigned long delay = (predicted > target) ? (predicted - target) : 0;
+#else
     unsigned long delay = (predicted > currentDwellUs) ? (predicted - currentDwellUs) : 0;
+#endif
 
 #if !ENABLE_DWELL_DELAY
     delay = 0;  // data-collection build: always fire immediately
 #endif
-    // Everything above (float table lookup, RPM maths) takes ~200 us after
-    // the stamp 't' was taken, and Timer4 only starts counting after it, so
-    // the delay would land that much late. Charge the elapsed compute time
-    // against the delay.
-    {
-      unsigned long spent = microSeconds() - t;
-      delay = (delay > spent) ? (delay - spent) : 0;
-    }
     lastAppliedDelayUs = delay;
 
     g_coil_trigger_active = true;
@@ -398,7 +565,7 @@ void onIGTRising(void) {
     }
 
     // Covers the full delay + dwell window, not just the dwell itself.
-    ignore_igt_until = lastDwellRequestMicros + delay + currentDwellUs + 300;
+    ignoreWindowUs = delay + currentDwellUs + 300;
 
   } else {
     // Find a way to compensate for the miss here - spoils the whole flow if one is missed.
@@ -419,14 +586,17 @@ void onIGTRising(void) {
 
 
 //COP end
-// IGT now arrives through a PC817 optocoupler with a 4.7k pull-up on the Arduino
-// side: idle = HIGH, an active stock-ECU IGT pulse pulls the pin LOW. With
-// IGT_ACTIVE_LOW 1 the "rising" (dwell start) logic below runs on the pin's
-// FALLING edge and the "falling" (spark) logic on its RISING edge. Set to 0
-// for the old direct, non-inverted wiring.
-#define IGT_ACTIVE_LOW 1
 
 static uint8_t lastPINK = 0;
+
+// True while the stock IGT is asserted on A10 (honours IGT_ACTIVE_LOW).
+bool igtPinAsserted(void) {
+#if IGT_ACTIVE_LOW
+  return !(PINK & (1 << 2));
+#else
+  return (PINK & (1 << 2));
+#endif
+}
 
 ISR(PCINT2_vect) {
 
@@ -440,16 +610,45 @@ ISR(PCINT2_vect) {
 #else
     bool igtAsserted = (current & (1 << 2));
 #endif
+#if REC_ENABLE
+    uint32_t evT = microSeconds();
+#endif
     if (igtAsserted) {
       // IGT just became active (start of stock dwell; "rising" in logical terms)
+#if REC_ENABLE
+      unsigned int rc0 = igtWhileUnsynced, rc1 = igtCountRejected, rc2 = igtCountDeadTime, rc3 = gtcount;
+      int rc4 = igtcountmiss;
+#endif
 #if CFG_RAW_IGT_LOG
       unsigned long rawNow = microSeconds();
       rawPrevRiseTime = rawRiseTime;
       rawRiseTime = rawNow;
 #endif
       onIGTRising();
+#if REC_ENABLE
+      {
+        uint8_t code = 9;  // 9 = none of the counters moved (shouldn't happen)
+        if (gtcount != rc3) code = 0;
+        else if (igtcountmiss != rc4) code = 4;
+        else if (igtWhileUnsynced != rc0) code = 1;
+        else if (igtCountRejected != rc1) code = 2;
+        else if (igtCountDeadTime != rc2) code = 3;
+        recEvent(evT, 'R', code, (uint16_t)currentRpm, code == 0 ? (uint16_t)lastAppliedDelayUs : 0);
+      }
+#endif
     } else {
       // IGT just became inactive (stock spark instant; "falling" in logical terms)
+#if ENABLE_EDGE_FIRE
+      // Fire now if our dwell is in progress. If it hasn't started yet (delay still pending) or the
+      // Timer1 backstop already fired, there is nothing to end here and the old path applies.
+      if (syncState == SYNCED && g_coil_trigger_active && coilOn && coilPinIsHigh(activeCoilPin)) {
+        TCCR1B &= ~((1 << CS12) | (1 << CS11) | (1 << CS10));
+        TIMSK1 &= ~(1 << OCIE1A);
+        TIFR1 = (1 << OCF1A);
+        coilOn = false;
+        fireActiveCoil();
+      }
+#endif
 #if CFG_RAW_IGT_LOG
       unsigned long fallNow = microSeconds();
       rawFallTime = fallNow;
@@ -472,6 +671,9 @@ ISR(PCINT2_vect) {
         // launch fake IGF because firing hasn't begun
         startTimer3_us(500);
       }
+#if REC_ENABLE
+      recEvent(evT, 'F', 0, (uint16_t)currentRpm, 0);
+#endif
     }
   }
 
@@ -612,27 +814,7 @@ ISR(TIMER1_COMPA_vect) {
     return;
   }
 
-#if CFG_RAW_IGT_LOG
-  ourSparkTime = microSeconds();
-#endif
-
-  if (nextCoilToFire == COIL_4_PIN) {
-    PORTC &= ~(1 << PC3);         // Pin 34 LOW
-    nextCoilToFire = COIL_2_PIN;  // Next is cylinder 2
-  } else if (nextCoilToFire == COIL_3_PIN) {
-    PORTC &= ~(1 << PC5);         // Pin 32 LOW
-    nextCoilToFire = COIL_4_PIN;  // Next is cylinder 4
-  } else if (nextCoilToFire == COIL_2_PIN) {
-    PORTD &= ~(1 << PD7);         // Pin 38 LOW
-    nextCoilToFire = COIL_1_PIN;  // Next is cylinder 1
-  } else if (nextCoilToFire == COIL_1_PIN) {
-    PORTC &= ~(1 << PC7);         // Pin 30 LOW
-    nextCoilToFire = COIL_3_PIN;  // Next is cylinder 3
-  }
-
-  g_coil_trigger_active = false;  // Mark trigger as inactive
-
-  startTimer3_us(500);
+  fireActiveCoil();
 }
 
 // ---- Reset-cause capture ---------------------------------------------
@@ -801,11 +983,15 @@ void setup(void) {
     cli();
     lastEdgeTime = now;
     last_igt_time = now;
-    ignore_igt_until = 0;
+    ignoreWindowUs = 0;
     ctrlLastRiseTime = 0;
     lastHeartBeat = now;
     lastLogTime = now;
     lastBatCheck = now;
+#if REC_ENABLE
+    recHoldoffStart = now;
+    recHoldoffUs = REC_ARM_DELAY_US;
+#endif
     sei();
   }
 
@@ -844,6 +1030,316 @@ static inline unsigned long readStamp(volatile unsigned long &v) {
   return x;
 }
 
+#if REC_ENABLE
+// ---- recorder service (runs from loop(); never blocks) ----
+#define REC_ARMED 0
+#define REC_POST 1
+#define REC_DUMP 2
+#define REC_LINE_MAX 170
+uint8_t recState = REC_ARMED;
+uint16_t recHist[REC_HIST];
+uint8_t recHistN = 0, recHistPos = 0;
+unsigned long recLastSample = 0;
+unsigned long recTrigTime = 0;
+uint16_t recTrigSeq = 0;
+char recReason = '?';
+uint16_t recTrigMax = 0, recTrigCur = 0;
+uint8_t recDumpPos = 0, recDumpLeft = 0, recDumpN = 0;
+bool recSeenInit = false;
+unsigned int recSeenTmo = 0, recSeenBack = 0;
+int recSeenMiss = 0;
+// dump streaming state
+uint8_t recStage = 0;                // 0 header, 1 cycle lines, 2 summary, 3 end
+char recLine[REC_LINE_MAX];          // line waiting for TX space
+uint8_t recLineLen = 0;              // 0 = nothing pending
+int16_t recBefore = 0, recOrd = 0;   // pairable R events before the trigger / seen so far
+uint8_t recAttF = 255, recAttS = 255;  // ring offsets already attached to the last cycle
+uint16_t recCntOk = 0, recCntUns = 0, recCntDeb = 0, recCntDead = 0, recCntMiss = 0, recOrphans = 0;
+uint32_t recPrevR = 0, recMinPer = 0xFFFFFFFFUL, recMaxPer = 0;
+bool recHavePrevR = false;
+uint32_t recMaxAbsDelta = 0;
+
+// RPM as the control path sees it, but decaying once accepted edges stop arriving
+// (currentRpm alone freezes at its last value when the engine dies).
+uint16_t recEffectiveRpm(unsigned long now) {
+  unsigned long r = readStamp(currentRpm);
+  unsigned long el = elapsedMicroseconds(readStamp(lastEdgeMicros), now);
+  if (el > 0) {
+    unsigned long rr = 30000000UL / el;
+    if (rr < r) r = rr;
+  }
+  return (r > 65535UL) ? 65535 : (uint16_t)r;
+}
+
+void recTrigger(char reason, uint16_t mx, uint16_t cur, unsigned long now) {
+  uint8_t s = SREG;
+  cli();
+  recTrigSeq = evSeq;
+  SREG = s;
+  recReason = reason;
+  recTrigMax = mx;
+  recTrigCur = cur;
+  recTrigTime = now;
+  recState = REC_POST;
+}
+
+static inline bool recIsPairable(uint8_t code) {
+  return code == 0 || code == 1 || code == 9;
+}
+
+static const char *recResultName(uint8_t code) {
+  switch (code) {
+    case 0: return "OK";
+    case 1: return "UNSYNCED";
+    case 2: return "DEBOUNCED";
+    case 3: return "DEAD";
+    case 4: return "MISS";
+    default: return "NONE";
+  }
+}
+
+// signed time relative to the trigger, in ms with one decimal ("-612.4")
+static void recFmtT(char *out, uint8_t n, uint32_t t) {
+  long d = (long)(t - (uint32_t)recTrigTime);
+  char sg = '+';
+  if (d < 0) { sg = '-'; d = -d; }
+  long tenth = d / 100;
+  if (sg == '+') snprintf(out, n, "%ld.%ld", tenth / 10, tenth % 10);
+  else snprintf(out, n, "-%ld.%ld", tenth / 10, tenth % 10);
+}
+
+// Build the next cycle / reject line from the frozen ring into recLine. Consumes one R event
+// (plus any F/S events that are not part of a cycle). Returns false when the ring is exhausted.
+bool recBuildLine(void) {
+  while (recDumpLeft) {
+    EvRec &e = evRing[recDumpPos];
+    uint8_t off = (uint8_t)(recDumpN - recDumpLeft);  // offset from dump start
+    recDumpPos = (uint8_t)((recDumpPos + 1) & (REC_LEN - 1));
+    recDumpLeft--;
+    if (e.kind == 'F') continue;
+    if (e.kind == 'S') {
+      if (off != recAttS) recOrphans++;
+      continue;
+    }
+    if (e.kind != 'R') continue;
+
+    bool pair = recIsPairable(e.code);
+    int16_t cyc = 0;
+    if (pair) {
+      cyc = (int16_t)(recOrd - recBefore);
+      recOrd++;
+    }
+    // look ahead for the matching F and S
+    bool hasF = false, hasS = false;
+    uint32_t fT = 0, sT = 0;
+    uint8_t sDwell = 0, sCoil = 0;
+    uint16_t dwell = 0;
+    uint8_t p = recDumpPos;
+    recAttF = recAttS = 255;
+    for (uint8_t k = 1; k <= recDumpLeft; k++) {
+      EvRec &n = evRing[p];
+      uint8_t noff = (uint8_t)(off + k);
+      p = (uint8_t)((p + 1) & (REC_LEN - 1));
+      if (n.kind == 'R' && (pair ? recIsPairable(n.code) : true)) break;
+      if (n.kind == 'F' && !hasF) { hasF = true; fT = n.t; recAttF = noff; }
+      else if (n.kind == 'S' && pair && !hasS) { hasS = true; sT = n.t; sCoil = n.code; dwell = n.dly; recAttS = noff; }
+    }
+    (void)sDwell;
+
+    if (pair) {
+      if (recHavePrevR) {
+        uint32_t per = e.t - recPrevR;
+        if (per < recMinPer) recMinPer = per;
+        if (per > recMaxPer) recMaxPer = per;
+      }
+      recPrevR = e.t;
+      recHavePrevR = true;
+    }
+    switch (e.code) {
+      case 0: recCntOk++; break;
+      case 1: recCntUns++; break;
+      case 2: recCntDeb++; break;
+      case 3: recCntDead++; break;
+      case 4: recCntMiss++; break;
+      default: break;
+    }
+
+    char tb[14], cb[8], wb[10], db[10], hb[10], ab[10], sb[10], kb[4];
+    recFmtT(tb, sizeof(tb), e.t);
+    if (pair) snprintf(cb, sizeof(cb), "%d", (int)cyc); else strcpy(cb, "-");
+    if (hasF) snprintf(wb, sizeof(wb), "%lu", (unsigned long)(fT - e.t)); else strcpy(wb, "-");
+    if (e.code == 0) snprintf(db, sizeof(db), "%u", (unsigned)e.dly); else strcpy(db, "-");
+    if (hasS) {
+      snprintf(hb, sizeof(hb), "%u", (unsigned)dwell);
+      snprintf(ab, sizeof(ab), "%lu", (unsigned long)(sT - e.t));
+      snprintf(kb, sizeof(kb), "%u", (unsigned)sCoil);
+    } else {
+      strcpy(hb, "-"); strcpy(ab, "-"); strcpy(kb, "-");
+    }
+    if (hasS && hasF) {
+      long dl = (long)(fT - sT);
+      snprintf(sb, sizeof(sb), "%ld", dl);
+      uint32_t ad = (uint32_t)(dl < 0 ? -dl : dl);
+      if (ad > recMaxAbsDelta) recMaxAbsDelta = ad;
+    } else strcpy(sb, "-");
+    snprintf(recLine, sizeof(recLine),
+             "C: %s, T: %sms, RPM: %u, Result: %s, Width: %s, Dly: %s, Dwell: %s, SparkAfterRise: %s, SparkDelta: %s, Coil: %s\n",
+             cb, tb, (unsigned)e.rpm, recResultName(e.code), wb, db, hb, ab, sb, kb);
+    recLineLen = (uint8_t)strlen(recLine);
+    return true;
+  }
+  return false;
+}
+
+static const char *recTrigName(char r) {
+  switch (r) {
+    case 'r': return "RPM_DROP";
+    case 't': return "SYNC_TIMEOUT";
+    case 'm': return "MISS";
+    case 'b': return "BACKSTOP";
+    default: return "UNKNOWN";
+  }
+}
+
+void recDumpStep(unsigned long now) {
+  for (uint8_t k = 0; k < 3; k++) {
+    if (recLineLen) {  // a built line is waiting for TX space
+      if (txFree() <= recLineLen) return;
+      simpletx(recLine);
+      recLineLen = 0;
+      continue;
+    }
+    if (recStage == 0) {
+      snprintf(recLine, sizeof(recLine), "====\nREC: Trigger: %s, RPMmax: %u, RPMnow: %u, Events: %u, AtMs: %lu\n",
+               recTrigName(recReason), (unsigned)recTrigMax, (unsigned)recTrigCur, (unsigned)recDumpN, recTrigTime / 1000UL);
+      recLineLen = (uint8_t)strlen(recLine);
+      recStage = 1;
+    } else if (recStage == 1) {
+      if (!recBuildLine()) recStage = 2;
+    } else if (recStage == 2) {
+      snprintf(recLine, sizeof(recLine),
+               "SUM: OK: %u, UNSYNCED: %u, DEBOUNCED: %u, DEAD: %u, MISS: %u, MinPeriod: %lu, MaxPeriod: %lu, MaxAbsSparkDelta: %lu, Orphans: %u\n",
+               recCntOk, recCntUns, recCntDeb, recCntDead, recCntMiss,
+               (unsigned long)(recMinPer == 0xFFFFFFFFUL ? 0UL : recMinPer), (unsigned long)recMaxPer,
+               (unsigned long)recMaxAbsDelta, recOrphans);
+      recLineLen = (uint8_t)strlen(recLine);
+      recStage = 3;
+    } else {
+      if (txFree() < 24) return;
+      simpletx("REC: end\n====\n");
+      uint8_t s = SREG;
+      cli();
+      evFrozen = false;
+      SREG = s;
+      recState = REC_ARMED;
+      recHoldoffStart = now;
+      recHoldoffUs = REC_REARM_US;
+      recHistN = 0;
+      recHistPos = 0;
+      recSeenInit = false;  // re-read the fault counters so the same fault doesn't retrigger
+      return;
+    }
+  }
+}
+
+void recService(void) {
+  unsigned long now = microSeconds();
+
+  if (recState == REC_DUMP) {
+    recDumpStep(now);
+    return;
+  }
+
+  if (recState == REC_POST) {
+    uint8_t s = SREG;
+    cli();
+    uint16_t seq = evSeq;
+    SREG = s;
+    if ((uint16_t)(seq - recTrigSeq) >= REC_POST_EVENTS || elapsedMicroseconds(recTrigTime, now) > REC_POST_TIMEOUT_US) {
+      uint8_t n;
+      s = SREG;
+      cli();
+      evFrozen = true;
+      n = (evSeq >= REC_LEN) ? REC_LEN : (uint8_t)evSeq;
+      recDumpPos = (uint8_t)((evHead - n) & (REC_LEN - 1));
+      SREG = s;
+      recDumpLeft = n;
+      recDumpN = n;
+      // cycle numbering: C = 0 is the first handled assert at/after the trigger
+      recBefore = 0;
+      for (uint8_t i = 0; i < n; i++) {
+        EvRec &e = evRing[(uint8_t)((recDumpPos + i) & (REC_LEN - 1))];
+        if (e.kind == 'R' && recIsPairable(e.code) && (int32_t)(e.t - (uint32_t)recTrigTime) < 0) recBefore++;
+      }
+      recOrd = 0;
+      recStage = 0;
+      recLineLen = 0;
+      recAttF = recAttS = 255;
+      recCntOk = recCntUns = recCntDeb = recCntDead = recCntMiss = recOrphans = 0;
+      recMinPer = 0xFFFFFFFFUL;
+      recMaxPer = 0;
+      recMaxAbsDelta = 0;
+      recHavePrevR = false;
+      recState = REC_DUMP;
+    }
+    return;
+  }
+
+  // ---- armed: look for a trigger ----
+  if (recHoldoffUs) {
+    if (elapsedMicroseconds(recHoldoffStart, now) < recHoldoffUs) return;
+    recHoldoffUs = 0;
+  }
+
+#if REC_TRIG_ON_FAULT
+  {
+    uint8_t s = SREG;
+    cli();
+    unsigned int tmo = syncTimeoutCount, back = backstopMissCount;
+    int miss = igtcountmiss;
+    SREG = s;
+    if (!recSeenInit) {
+      recSeenInit = true;
+      recSeenTmo = tmo;
+      recSeenBack = back;
+      recSeenMiss = miss;
+    } else {
+      char why = 0;
+      if (tmo != recSeenTmo) why = 't';
+      else if (miss > recSeenMiss) why = 'm';
+      else if (back != recSeenBack) why = 'b';
+      recSeenTmo = tmo;
+      recSeenBack = back;
+      recSeenMiss = miss;  // igtcountmiss is zeroed on sync loss, so track it both ways
+      if (why) {
+        recTrigger(why, 0, recEffectiveRpm(now), now);
+        return;
+      }
+    }
+  }
+#endif
+
+  if (elapsedMicroseconds(recLastSample, now) < REC_SAMPLE_US) return;
+  recLastSample = now;
+
+  uint16_t cur = recEffectiveRpm(now);
+  recHist[recHistPos] = cur;
+  recHistPos = (uint8_t)((recHistPos + 1) % REC_HIST);
+  if (recHistN < REC_HIST) {
+    recHistN++;
+    return;
+  }
+
+  uint16_t mx = 0;
+  for (uint8_t i = 0; i < REC_HIST; i++)
+    if (recHist[i] > mx) mx = recHist[i];
+
+  if (mx >= REC_MIN_RPM && (unsigned long)cur * 100UL <= (unsigned long)mx * (100UL - REC_DROP_PCT)) {
+    recTrigger('r', mx, cur, now);
+  }
+}
+#endif  // REC_ENABLE
+
 void loop(void) {
 
   if (buzzerStepsLeft && elapsedMicroseconds(buzzerLastStep) >= BUZZER_STEP_US) {
@@ -875,7 +1371,15 @@ void loop(void) {
 
 #if (CFG_SERIAL_TX == 1)
 
-  if (elapsedMicroseconds(lastLogTime) > LOG_INTERVAL_US) {
+#if REC_ENABLE
+  recService();
+#endif
+
+  if (elapsedMicroseconds(lastLogTime) > LOG_INTERVAL_US
+#if REC_ENABLE
+      && recState != REC_DUMP  // keep the TX buffer free for the dump (it takes ~0.6 s)
+#endif
+  ) {
 
     // Stamp before printing so the period is start-to-start (~LOG_INTERVAL_US),
     // not LOG_INTERVAL_US plus however long the print takes.
@@ -897,6 +1401,9 @@ void loop(void) {
     int unsSample = (int)igtWhileUnsynced;
     int backSample = (int)backstopMissCount;
     int tmoSample = (int)syncTimeoutCount;
+    unsigned int totalSample = allgtcount;  // (Total/Handled printing is commented out below)
+    unsigned int handledSample = gtcount;
+    unsigned int actualDwellSample = lastActualDwellUs;
     sei();
 
     // How far our derived spark lands from the real stock IGT fall.
@@ -911,14 +1418,27 @@ void loop(void) {
     simpletx(format(vbatt_filtered * 1000.0f));
     simpletx(", RawDwell: ");
     simpletx(inttochar(dwellSample, myBuffer, sizeof(myBuffer)));
-    simpletx(", CalcDwell: ");
-    simpletx(inttochar(currentDwellUs, myBuffer, sizeof(myBuffer)));
+    // simpletx(", CalcDwell: ");  // disabled for now - re-enable if needed
+    // simpletx(inttochar(currentDwellUs, myBuffer, sizeof(myBuffer)));
     simpletx(", SparkDeltaUs: ");  // +early / -late vs the stock IGT fall
     simpletx(inttochar((int)sparkDeltaUs, myBuffer, sizeof(myBuffer)));
-    simpletx(", Dly: ");  // delay applied to the latest accepted rising edge
-    simpletx(inttochar((int)delaySample, myBuffer, sizeof(myBuffer)));
-    simpletx(", St: ");  // syncState enum value (0 = WAITING_FOR_EDGE)
-    simpletx(inttochar(stateSample, myBuffer, sizeof(myBuffer)));
+    // simpletx(", Dly: ");  // disabled for now: delay applied to the latest accepted rising edge
+    // simpletx(inttochar((int)delaySample, myBuffer, sizeof(myBuffer)));
+    // simpletx(", St: ");  // disabled for now: syncState enum value (0 = WAITING_FOR_EDGE)
+    // simpletx(inttochar(stateSample, myBuffer, sizeof(myBuffer)));
+    // Incoming-signal check: Total = every IGT asserted edge seen, Handled = the
+    // ones that passed sync/debounce/dead-time and started a dwell.
+    // Disabled for now - re-enable if needed:
+    // snprintf(myBuffer, sizeof(myBuffer), "%u", totalSample);
+    // simpletx(", Total: ");
+    // simpletx(myBuffer);
+    // snprintf(myBuffer, sizeof(myBuffer), "%u", handledSample);
+    // simpletx(", Handled: ");
+    // simpletx(myBuffer);
+    // Dwell actually delivered to the coil on the most recent spark (measured coil-on time).
+    snprintf(myBuffer, sizeof(myBuffer), "%u", actualDwellSample);
+    simpletx(", Dwell: ");
+    simpletx(myBuffer);
     simpletx(", Rej: ");
     simpletx(inttochar(rejSample, myBuffer, sizeof(myBuffer)));
     simpletx(", Dead: ");
@@ -998,6 +1518,14 @@ void loop(void) {
       (trigSample && elapsedMicroseconds(cycleStartSample) > SAFETY_MAX_CYCLE_US)) {
     {
       cli();
+      // A coil that was really energised is being dropped here, which makes it spark, so that
+      // cylinder has fired: advance the firing order exactly as the normal path would. Re-checked
+      // under cli() because an ISR may have fired it since the snapshot above. A pending delay
+      // that never started a dwell fired nothing and does not advance.
+      if (coilOn && coilPinIsHigh(activeCoilPin)) {
+        nextCoilToFire = nextInFiringOrder(activeCoilPin);
+      }
+      activeCoilPin = 0;
       coilOn = false;
       PORTC &= ~((1 << PC7) | (1 << PC5) | (1 << PC3));
       PORTD &= ~(1 << PD7);
@@ -1256,6 +1784,15 @@ void txFlush(void) {
   while (!(UCSR0A & (1 << TXC0))) {  // last byte may still be shifting out
     if (elapsedMicroseconds(start) > 150000UL) return;
   }
+}
+
+// Free bytes in the TX ring (usable capacity is one less than the size).
+uint8_t txFree(void) {
+  uint8_t s = SREG;
+  cli();
+  uint8_t f = (uint8_t)(txTail - txHead - 1);
+  SREG = s;
+  return f;
 }
 
 unsigned long millis2(){
